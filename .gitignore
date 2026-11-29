@@ -71,3 +71,6 @@ Desktop.ini
 *.swo
 .vscode/
 .idea/
+
+# 本地项目交接文档（含本机路径，仅留存本地不上传仓库）
+docs/*项目交接文档*
