@@ -9,6 +9,7 @@ pub mod forwarder;
 pub mod human_errors;
 pub mod license;
 pub mod logger;
+pub mod network_repair;
 pub mod proxy_store;
 pub mod socks5;
 pub mod tool_launcher;
@@ -43,9 +44,31 @@ pub struct AppContext {
     pub watchdog: Arc<Watchdog>,
     pub tray_mgr: Arc<TrayManager>,
     pub background_lease: Mutex<Option<ForwarderLease>>,
+    pub last_error_code: Mutex<Option<String>>,
 }
 
 impl AppContext {
+    pub fn record_error_code(&self, code: impl Into<String>) {
+        let code_str = code.into();
+        if !code_str.trim().is_empty() {
+            if let Ok(mut g) = self.last_error_code.lock() {
+                *g = Some(code_str);
+            }
+        }
+    }
+
+    pub fn clear_error_code(&self) {
+        if let Ok(mut g) = self.last_error_code.lock() {
+            *g = None;
+        }
+    }
+
+    pub fn last_error_code(&self) -> Option<String> {
+        self.last_error_code
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
     /// 根据当前熔断态、浏览器运行态与后台转发器状态刷新系统托盘图标与菜单可用性
     pub fn refresh_tray_visual(&self, _app: &AppHandle) {
         let visual = if self.watchdog.is_locked() {
@@ -163,6 +186,7 @@ pub fn run() {
             watchdog,
             tray_mgr,
             background_lease: Mutex::new(None),
+            last_error_code: Mutex::new(None),
         })
         .setup(|app| {
             let handle = app.handle().clone();
@@ -337,6 +361,11 @@ pub fn run() {
             commands::export_log,
             commands::clear_log,
             commands::reset_env,
+            commands::purify_environment,
+            commands::repair_network,
+            commands::check_brave_status,
+            commands::get_brave_download_info,
+            commands::pick_brave_path,
             commands::open_external,
             commands::hide_to_tray,
             commands::confirm_exit_app,

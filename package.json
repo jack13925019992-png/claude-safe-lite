@@ -1,7 +1,7 @@
 {
   "name": "claude-safe-lite",
   "private": true,
-  "version": "2.0.0",
+  "version": "2.1.0",
   "description": "Claude Safe Lite v2 - 跨平台安全代理转发与防泄露浏览器启动器 (Windows & macOS)",
   "type": "module",
   "scripts": {

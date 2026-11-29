@@ -5,19 +5,25 @@ use std::time::Duration;
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager, State};
 
-use crate::browser_launcher::{BrowserLifecycleState, DetectedBrowser};
+use crate::browser_launcher::{
+    check_brave_status as detect_brave_status, detect_browser,
+    get_brave_download_info as resolve_brave_download_info, resolve_browser_executable_path,
+    BraveDetectionStatus, BraveDownloadInfo, BrowserLifecycleState, DetectedBrowser,
+};
 use crate::checker::{CheckItemResult, CheckReport};
 use crate::constants::PREFLIGHT_CHECK_TIMEOUT_SECS;
 use crate::forwarder::{ForwarderStateSnapshot, LeaseOwner};
 use crate::human_errors::HumanizedError;
 use crate::license::LicenseStatusView;
 use crate::logger::{LogKind, LogLevel};
+use crate::network_repair::{execute_network_repair, NetworkRepairResult};
 use crate::proxy_store::{
     AppSettings, BrowserProfileEnv, ParsedProxyDraft, ProxyView, SaveProxyInput, StoreError,
 };
 use crate::tool_launcher::{
-    execute_reset_environment, launch_claude_code_cli, launch_claude_desktop_app,
-    open_external_https_url, show_save_log_dialog, ResetEnvOptions, ResetSummary,
+    execute_purify_environment, execute_reset_environment, launch_claude_code_cli,
+    launch_claude_desktop_app, open_external_https_url, show_pick_brave_dialog,
+    show_save_log_dialog, PurifyEnvOptions, PurifySummary, ResetEnvOptions, ResetSummary,
 };
 use crate::watchdog::CircuitBreakerSnapshot;
 use crate::AppContext;
@@ -38,6 +44,8 @@ pub struct AppFullStateResponse {
     pub proxies: Vec<ProxyView>,
     pub active_proxy_id: Option<String>,
     pub settings: AppSettings,
+    pub has_initial_purified: bool,
+    pub brave_status: BraveDetectionStatus,
     pub browser_envs: Vec<BrowserProfileEnv>,
     pub active_browser_env_id: String,
     pub browser_state: BrowserLifecycleState,
@@ -73,7 +81,7 @@ pub struct ProxyListResponse {
     pub active_proxy_id: Option<String>,
 }
 
-/// 「启动安全浏览器」返回的多态结构（精准承载阻断、非关键项黄灯二次确认与启动成功）
+/// 「启动安全浏览器」返回的多态结构（精准承载阻断、Brave 缺失引导、非关键项黄灯二次确认与启动成功）
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "outcome", rename_all = "camelCase")]
 pub enum LaunchBrowserResponse {
@@ -86,6 +94,10 @@ pub enum LaunchBrowserResponse {
     NeedsWarningConfirm {
         warnings: Vec<CheckItemResult>,
         report: CheckReport,
+    },
+    #[serde(rename_all = "camelCase")]
+    BraveMissing {
+        download_info: BraveDownloadInfo,
     },
     #[serde(rename_all = "camelCase")]
     Blocked {
@@ -141,6 +153,8 @@ pub fn get_app_state(ctx: State<'_, AppContext>) -> AppFullStateResponse {
     let license = ctx.proxy_store.get_license_status();
     let (proxies, active_proxy_id) = ctx.proxy_store.list_proxies();
     let settings = ctx.proxy_store.get_settings();
+    let has_initial_purified = ctx.proxy_store.has_initial_purified();
+    let brave_status = detect_brave_status(settings.custom_browser_path.as_deref());
     let (browser_envs, active_browser_env_id) = ctx.proxy_store.list_browser_envs();
     let browser_state = if ctx.browser_launcher.is_running() {
         BrowserLifecycleState::Running
@@ -153,6 +167,8 @@ pub fn get_app_state(ctx: State<'_, AppContext>) -> AppFullStateResponse {
         proxies,
         active_proxy_id,
         settings,
+        has_initial_purified,
+        brave_status,
         browser_envs,
         active_browser_env_id,
         browser_state,
@@ -486,12 +502,30 @@ pub async fn run_checks(
         })?;
 
     let app_for_emit = app.clone();
-    let report = ctx
+    let report = match ctx
         .checker
         .run_all_checks(upstream, move |progress| {
             let _ = app_for_emit.emit(EVENT_CHECK_PROGRESS, progress);
         })
-        .await?;
+        .await
+    {
+        Ok(rep) => rep,
+        Err(err) => {
+            ctx.record_error_code(&err.code);
+            return Err(err);
+        }
+    };
+
+    if let Some(bad_item) = report
+        .items
+        .iter()
+        .find(|i| i.status == crate::checker::LightStatus::Red)
+        .and_then(|i| i.error.as_ref())
+    {
+        ctx.record_error_code(&bad_item.code);
+    } else if report.critical_all_green() {
+        ctx.clear_error_code();
+    }
 
     // 熔断态下：若关键项（01、02、04）全绿且无明确泄露，自动解除熔断锁定！
     if ctx.watchdog.try_unlock_after_recheck(&report) {
@@ -534,8 +568,24 @@ pub async fn launch_browser(
         .ensure_authorized()
         .map_err(|e| map_store_err(e, &ctx))?;
 
+    // 0. 首次强制净化门禁（新装空白用户必须先完成一次净化，老用户已自动无感置为 true）
+    if !ctx.proxy_store.has_initial_purified() {
+        let err = HumanizedError::new(
+            "INITIAL_PURIFY_REQUIRED",
+            "新装客户端首次启动前请先点击「第一步：一键净化环境（首次必做）」以清理残余痕迹并写入隐私防泄露配置",
+            "has_initial_purified == false",
+            Some(&ctx.logger),
+        );
+        ctx.record_error_code(&err.code);
+        return Ok(LaunchBrowserResponse::Blocked {
+            reason: err,
+            report: None,
+        });
+    }
+
     // 1. 熔断锁定态硬性拦截（严禁通过 force 强制启动绕过！需求 4.4 & 5.1）
     if ctx.watchdog.is_locked() {
+        ctx.record_error_code("LOCKED_BY_CIRCUIT_BREAKER");
         return Err(HumanizedError::new(
             "LOCKED_BY_CIRCUIT_BREAKER",
             "安全熔断已触发，请先点击【重新检测】通过后再启动",
@@ -544,11 +594,28 @@ pub async fn launch_browser(
         ));
     }
 
+    let settings = ctx.proxy_store.get_settings();
+
+    // 2. Brave 浏览器前置静默探测（缺失时直接弹出引导框，已安装则零打扰丝滑继续）
+    if let Err(browser_err) = detect_browser(settings.custom_browser_path.as_deref(), None) {
+        ctx.record_error_code(&browser_err.code);
+        if browser_err.code == "BRAVE_NOT_FOUND" {
+            return Ok(LaunchBrowserResponse::BraveMissing {
+                download_info: resolve_brave_download_info(),
+            });
+        }
+        return Ok(LaunchBrowserResponse::Blocked {
+            reason: browser_err,
+            report: None,
+        });
+    }
+
     let upstream = ctx
         .proxy_store
         .resolve_active_upstream()
         .map_err(|e| map_store_err(e, &ctx))?
         .ok_or_else(|| {
+            ctx.record_error_code("NO_ACTIVE_PROXY");
             HumanizedError::new(
                 "NO_ACTIVE_PROXY",
                 "请先添加并保存真实代理配置",
@@ -556,8 +623,6 @@ pub async fn launch_browser(
                 Some(&ctx.logger),
             )
         })?;
-
-    let settings = ctx.proxy_store.get_settings();
     let mut baseline_ip: Option<String> = None;
     let mut baseline_country: Option<String> = None;
 
@@ -927,6 +992,115 @@ pub fn reset_env(
         ctx.drop_background_forwarder();
     }
     execute_reset_environment(&options, &ctx.browser_launcher, &ctx.proxy_store, &ctx.logger)
+}
+
+#[tauri::command]
+pub async fn purify_environment(
+    options: PurifyEnvOptions,
+    app: AppHandle,
+    ctx: State<'_, AppContext>,
+) -> Result<PurifySummary, HumanizedError> {
+    let browser_launcher = ctx.browser_launcher.clone();
+    let proxy_store = ctx.proxy_store.clone();
+    let logger = ctx.logger.clone();
+
+    let res = tokio::task::spawn_blocking(move || {
+        execute_purify_environment(&options, &browser_launcher, &proxy_store, &logger)
+    })
+    .await
+    .map_err(|e| {
+        HumanizedError::new(
+            "PURIFY_TASK_PANIC",
+            "一键净化执行异常中断",
+            e.to_string(),
+            Some(&ctx.logger),
+        )
+    })?;
+
+    match res {
+        Ok(summary) => {
+            ctx.refresh_tray_visual(&app);
+            Ok(summary)
+        }
+        Err(err) => {
+            ctx.record_error_code(&err.code);
+            Err(err)
+        }
+    }
+}
+
+#[tauri::command]
+pub async fn repair_network(
+    app: AppHandle,
+    ctx: State<'_, AppContext>,
+) -> Result<NetworkRepairResult, HumanizedError> {
+    // 1. 防止与安全模式 45 秒巡检打架：先暂停后台巡检与进行中的检测，但不破坏本地转发器服务
+    let watchdog_was_active = ctx.watchdog.snapshot().monitoring_active;
+    ctx.checker.cancel_current();
+    ctx.watchdog.stop_monitoring();
+
+    let result = execute_network_repair(watchdog_was_active, &ctx.logger).await;
+    if result.connectivity_ok {
+        ctx.clear_error_code();
+    } else {
+        ctx.record_error_code("NETWORK_REPAIR_STILL_OFFLINE");
+    }
+    ctx.refresh_tray_visual(&app);
+    Ok(result)
+}
+
+#[tauri::command]
+pub fn check_brave_status(ctx: State<'_, AppContext>) -> BraveDetectionStatus {
+    let settings = ctx.proxy_store.get_settings();
+    detect_brave_status(settings.custom_browser_path.as_deref())
+}
+
+#[tauri::command]
+pub fn get_brave_download_info() -> BraveDownloadInfo {
+    resolve_brave_download_info()
+}
+
+#[tauri::command]
+pub async fn pick_brave_path(
+    app: AppHandle,
+    ctx: State<'_, AppContext>,
+) -> Result<Option<BraveDetectionStatus>, HumanizedError> {
+    let picked = tokio::task::spawn_blocking(show_pick_brave_dialog)
+        .await
+        .ok()
+        .flatten();
+
+    let Some(raw_path) = picked else {
+        return Ok(None);
+    };
+
+    if resolve_browser_executable_path(&raw_path).is_none() {
+        let err = HumanizedError::new(
+            "CUSTOM_BROWSER_INVALID",
+            "所选文件不是有效的 Brave 浏览器可执行程序或 .app 应用包 → 请重新选择",
+            format!("Picked invalid Brave path: {:?}", raw_path),
+            Some(&ctx.logger),
+        );
+        ctx.record_error_code(&err.code);
+        return Err(err);
+    }
+
+    let mut current = ctx.proxy_store.get_settings();
+    current.custom_browser_path = Some(raw_path.to_string_lossy().to_string());
+    let saved = ctx
+        .proxy_store
+        .update_settings(current)
+        .map_err(|e| map_store_err(e, &ctx))?;
+
+    ctx.logger.info(
+        LogKind::App,
+        format!(
+            "用户已手动指定 Brave 浏览器路径: {}",
+            saved.custom_browser_path.as_deref().unwrap_or("")
+        ),
+    );
+    ctx.refresh_tray_visual(&app);
+    Ok(Some(detect_brave_status(saved.custom_browser_path.as_deref())))
 }
 
 #[tauri::command]

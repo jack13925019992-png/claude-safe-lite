@@ -7,6 +7,7 @@
 
 use chrono::Local;
 
+use crate::browser_launcher::check_brave_status;
 use crate::checker::LightStatus;
 use crate::forwarder::ForwarderStateSnapshot;
 use crate::logger::LogKind;
@@ -431,11 +432,35 @@ fn status_cn(st: LightStatus) -> &'static str {
     }
 }
 
+fn sanitize_local_user_path(raw_path: &str) -> String {
+    if let Some(home) = dirs::home_dir() {
+        let home_str = home.to_string_lossy();
+        if !home_str.is_empty() && raw_path.starts_with(home_str.as_ref()) {
+            return raw_path.replacen(home_str.as_ref(), "~", 1);
+        }
+    }
+    raw_path.to_string()
+}
+
 /// 生成完整的一键脱敏诊断报告文本
 pub fn build_sanitized_diagnostic_report(ctx: &AppContext) -> String {
     let now_str = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
     let app_version = env!("CARGO_PKG_VERSION");
     let os_version = detect_os_version_string();
+    let brave_status = check_brave_status(ctx.proxy_store.get_settings().custom_browser_path.as_deref());
+    let has_initial_purified = ctx.proxy_store.has_initial_purified();
+    let latest_report = ctx.checker.latest_report();
+    let recent_error_code = ctx
+        .last_error_code()
+        .or_else(|| {
+            latest_report.as_ref().and_then(|r| {
+                r.items
+                    .iter()
+                    .find(|i| i.status == LightStatus::Red || i.status == LightStatus::Yellow)
+                    .and_then(|i| i.error.as_ref().map(|e| e.code.clone()))
+            })
+        })
+        .unwrap_or_else(|| "NONE".to_string());
 
     let (proxies, active_proxy_id) = ctx.proxy_store.list_proxies();
     let settings = ctx.proxy_store.get_settings();
@@ -515,12 +540,36 @@ pub fn build_sanitized_diagnostic_report(ctx: &AppContext) -> String {
         ForwarderStateSnapshot::Stopped => "已停止".to_string(),
     };
 
+    let brave_desc = if brave_status.installed {
+        let kind_label = brave_status
+            .kind
+            .map(|k| k.display_name())
+            .unwrap_or("Brave");
+        let path_safe = brave_status
+            .path
+            .as_deref()
+            .map(sanitize_local_user_path)
+            .unwrap_or_else(|| "-".to_string());
+        format!("已就绪 ({}, 路径={})", kind_label, path_safe)
+    } else {
+        format!(
+            "未检测到 Brave (平台={})",
+            brave_status.download_info.platform_label
+        )
+    };
+
     let cb = ctx.watchdog.snapshot();
     let mut lines: Vec<String> = Vec::new();
     lines.push("================ Claude安全客户端 · 脱敏诊断报告 ================".to_string());
     lines.push(format!("生成时间: {}", now_str));
     lines.push(format!("软件版本: v{}", app_version));
-    lines.push(format!("系统版本: {}", os_version));
+    lines.push(format!("系统版本与架构: {} [{}]", os_version, std::env::consts::ARCH));
+    lines.push(format!("Brave 检测状态: {}", brave_desc));
+    lines.push(format!(
+        "首次净化状态: {}",
+        if has_initial_purified { "已完成" } else { "待首次净化" }
+    ));
+    lines.push(format!("最近错误码: {}", recent_error_code));
     lines.push(format!("授权状态: {}", license_desc));
     lines.push(format!("当前节点: {}", active_proxy_desc));
     lines.push(format!("浏览器环境: {} (共 {} 个独立环境)", active_env_name, envs.len()));

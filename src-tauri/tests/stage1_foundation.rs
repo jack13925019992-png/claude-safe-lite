@@ -8,7 +8,10 @@ use base64::engine::general_purpose::STANDARD as BASE64_STD;
 use base64::Engine;
 use uuid::Uuid;
 
-use claude_safe_lite_lib::constants::{CONFIG_BACKUP_FILE_NAME, CONFIG_FILE_NAME};
+use claude_safe_lite_lib::constants::{
+    CONFIG_BACKUP_FILE_NAME, CONFIG_DIR_NAME, CONFIG_FILE_NAME, PROFILES_DIR_NAME,
+    SANDBOX_DIR_NAME,
+};
 use claude_safe_lite_lib::crypto::{dpapi_decrypt, dpapi_encrypt, CryptoError};
 use claude_safe_lite_lib::diagnostics::{
     mask_license_code, mask_sensitive_host, scrub_text_for_diagnostics,
@@ -205,8 +208,8 @@ fn test_proxy_store_crud_atomic_bak_recovery_and_zero_plaintext() {
     assert!(!frontend_json.contains(secret));
     assert!(!frontend_json.contains("passwordEncrypted"));
 
-    // 落盘 config.json 绝不含明文密码
-    let on_disk = fs::read_to_string(dir.join(CONFIG_FILE_NAME)).unwrap();
+    // 落盘 config/config.json 绝不含明文密码
+    let on_disk = fs::read_to_string(store.config_dir().join(CONFIG_FILE_NAME)).unwrap();
     assert!(!on_disk.contains(secret));
     assert!(on_disk.contains("passwordEncrypted"));
 
@@ -223,7 +226,7 @@ fn test_proxy_store_crud_atomic_bak_recovery_and_zero_plaintext() {
         })
         .unwrap();
     assert!(updated.has_password);
-    assert!(dir.join(CONFIG_BACKUP_FILE_NAME).exists());
+    assert!(store.config_dir().join(CONFIG_BACKUP_FILE_NAME).exists());
 
     let upstream = store.resolve_active_upstream().unwrap().unwrap();
     assert_eq!(upstream.port, 1081);
@@ -277,7 +280,11 @@ fn test_proxy_store_crud_atomic_bak_recovery_and_zero_plaintext() {
 
     // 再写一次配置确保 .bak 包含最新状态，然后破坏主文件测试恢复
     store.set_active_browser_env(&active_env_id).unwrap();
-    fs::write(dir.join(CONFIG_FILE_NAME), "<<< CORRUPTED FILE >>>").unwrap();
+    fs::write(
+        store.config_dir().join(CONFIG_FILE_NAME),
+        "<<< CORRUPTED FILE >>>",
+    )
+    .unwrap();
 
     let reloaded = ProxyStore::load_or_init(dir.clone(), logger).unwrap();
     assert!(reloaded.take_recovered_notice());
@@ -285,6 +292,58 @@ fn test_proxy_store_crud_atomic_bak_recovery_and_zero_plaintext() {
     let (proxies, active) = reloaded.list_proxies();
     assert_eq!(proxies.len(), 1);
     assert_eq!(active.as_deref(), Some(copied.id.as_str()));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_physical_layering_and_legacy_migration() {
+    let dir = create_isolated_dir("legacy_migration");
+
+    // 1. 模拟 v2.0.0 旧版根目录 config.json 与 profiles/<proxyId>
+    let legacy_cfg = r#"{
+  "schemaVersion": 2,
+  "activeProxyId": "legacy-p1",
+  "settings": {
+    "customBrowserPath": null,
+    "safeModeEnabled": true,
+    "watchdogIntervalSec": 45,
+    "autoStartEnabled": false
+  },
+  "proxies": [
+    {
+      "id": "legacy-p1",
+      "name": "老版本节点",
+      "host": "198.51.100.99",
+      "port": 1080,
+      "authEnabled": false,
+      "username": "",
+      "passwordEncrypted": ""
+    }
+  ]
+}"#;
+    fs::write(dir.join(CONFIG_FILE_NAME), legacy_cfg).unwrap();
+    let legacy_profile = dir.join(PROFILES_DIR_NAME).join("legacy-p1");
+    fs::create_dir_all(&legacy_profile).unwrap();
+    fs::write(legacy_profile.join("Cookies"), b"legacy-cookie").unwrap();
+
+    let logger = Arc::new(Logger::new(&dir).unwrap());
+    let store = ProxyStore::load_or_init(dir.clone(), logger).unwrap();
+
+    // 2. 验证 config/ 与 sandbox/ 物理分层目录迁移成功
+    assert!(dir.join(CONFIG_DIR_NAME).join(CONFIG_FILE_NAME).is_file());
+    assert!(
+        dir.join(SANDBOX_DIR_NAME)
+            .join("legacy-p1")
+            .join("Cookies")
+            .is_file(),
+        "旧版 profiles 必须无感迁移到 sandbox/"
+    );
+    assert_eq!(store.list_proxies().0.len(), 1);
+    assert!(!store.has_initial_purified(), "无有效授权记录的空白态默认保持待净化");
+
+    store.mark_initial_purified().unwrap();
+    assert!(store.has_initial_purified());
 
     let _ = fs::remove_dir_all(&dir);
 }

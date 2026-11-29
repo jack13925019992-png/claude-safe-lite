@@ -4,6 +4,8 @@ import type {
   ActivateLicenseInput,
   AppFullStateResponse,
   AppSettings,
+  BraveDetectionStatus,
+  BraveDownloadInfo,
   BrowserEnvStateResponse,
   BrowserLifecycleState,
   CheckItemResult,
@@ -14,9 +16,12 @@ import type {
   LaunchBrowserResponse,
   LicenseStatusView,
   LogKind,
+  NetworkRepairResult,
   ParsedProxyDraft,
   ProxyListResponse,
   ProxyView,
+  PurifyEnvOptions,
+  PurifySummary,
   ResetEnvOptions,
   ResetSummary,
   SaveProxyInput,
@@ -138,6 +143,19 @@ export const api = {
 
   resetEnv: (options: ResetEnvOptions) =>
     invoke<ResetSummary>("reset_env", { options }),
+
+  purifyEnvironment: (options: PurifyEnvOptions) =>
+    invoke<PurifySummary>("purify_environment", { options }),
+
+  repairNetwork: () => invoke<NetworkRepairResult>("repair_network"),
+
+  checkBraveStatus: () => invoke<BraveDetectionStatus>("check_brave_status"),
+
+  getBraveDownloadInfo: () =>
+    invoke<BraveDownloadInfo>("get_brave_download_info"),
+
+  pickBravePath: () =>
+    invoke<BraveDetectionStatus | null>("pick_brave_path"),
 
   openExternal: (url: string) => invoke<void>("open_external", { url }),
 

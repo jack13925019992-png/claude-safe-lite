@@ -1,12 +1,32 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api, events, normalizeError } from "./api";
 import { ErrorBanner } from "./components/ErrorBanner";
+import {
+  BookShieldIcon,
+  CheckIcon,
+  CopyIcon,
+  FileTextIcon,
+  GlobeShieldIcon,
+  KeyIcon,
+  MonitorIcon,
+  PowerIcon,
+  RefreshIcon,
+  ServerIcon,
+  SettingsIcon,
+  ShieldIcon,
+  SparklesIcon,
+  TerminalIcon,
+  WifiWrenchIcon,
+} from "./components/Icons";
 import { LicenseGateView } from "./components/LicenseGateView";
 import {
+  AntiBanGuideModal,
+  BraveGuideModal,
   CreateBrowserEnvModal,
   LogViewerModal,
+  NetworkRepairModal,
   ProxyManagerModal,
-  ResetEnvModal,
+  PurifyEnvModal,
   RiskConfirmModal,
   SettingsModal,
   WatchdogAlertModal,
@@ -14,6 +34,8 @@ import {
 } from "./components/Modals";
 import type {
   AppSettings,
+  BraveDetectionStatus,
+  BraveDownloadInfo,
   BrowserLifecycleState,
   BrowserProfileEnv,
   CheckItemResult,
@@ -23,7 +45,9 @@ import type {
   HumanizedError,
   LicenseStatusView,
   LightStatus,
+  NetworkRepairResult,
   ProxyView,
+  PurifySummary,
   WatchdogAlertPayload,
 } from "./types";
 
@@ -87,16 +111,16 @@ const DEFAULT_FIVE_ITEMS: CheckItemResult[] = [
 function statusLabelText(st: LightStatus): string {
   switch (st) {
     case "green":
-      return "通过";
+      return "正常通过";
     case "yellow":
-      return "警告";
+      return "风险提示";
     case "red":
-      return "阻断/失败";
+      return "阻断失败";
     case "checking":
       return "检测中";
     case "pending":
     default:
-      return "待定";
+      return "待检测";
   }
 }
 
@@ -121,6 +145,10 @@ export default function App() {
     watchdogIntervalSec: 45,
     autoStartEnabled: false,
   });
+  const [hasInitialPurified, setHasInitialPurified] = useState<boolean>(true);
+  const [braveStatus, setBraveStatus] = useState<BraveDetectionStatus | null>(
+    null,
+  );
   const [browserEnvs, setBrowserEnvs] = useState<BrowserProfileEnv[]>([
     { id: "default", name: "默认环境" },
   ]);
@@ -147,6 +175,7 @@ export default function App() {
   const [topError, setTopError] = useState<HumanizedError | null>(null);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
   const [backupRecoveredNotice, setBackupRecoveredNotice] = useState(false);
+  const [diagCopied, setDiagCopied] = useState(false);
 
   // CLI 工作目录可选输入
   const [cliWorkdir, setCliWorkdir] = useState("");
@@ -157,7 +186,11 @@ export default function App() {
     "closed" | "list" | "create"
   >("closed");
   const [showLogModal, setShowLogModal] = useState(false);
-  const [showResetModal, setShowResetModal] = useState(false);
+  const [showPurifyModal, setShowPurifyModal] = useState(false);
+  const [showRepairModal, setShowRepairModal] = useState(false);
+  const [showAntiBanModal, setShowAntiBanModal] = useState(false);
+  const [braveGuideInfo, setBraveGuideInfo] =
+    useState<BraveDownloadInfo | null>(null);
   const [showSettingsModal, setShowSettingsModal] = useState(false);
   const [showCreateEnvModal, setShowCreateEnvModal] = useState(false);
   const [showCloseProtectModal, setShowCloseProtectModal] = useState(false);
@@ -177,7 +210,7 @@ export default function App() {
     setToastMessage(msg);
     setTimeout(() => {
       setToastMessage((cur) => (cur === msg ? null : cur));
-    }, 3500);
+    }, 3800);
   }, []);
 
   const triggerChecks = useCallback(async () => {
@@ -202,6 +235,8 @@ export default function App() {
     setProxies(st.proxies);
     setActiveProxyId(st.activeProxyId);
     setSettings(st.settings);
+    setHasInitialPurified(st.hasInitialPurified);
+    setBraveStatus(st.braveStatus);
     setBrowserEnvs(st.browserEnvs);
     setActiveBrowserEnvId(st.activeBrowserEnvId);
     setBrowserState(st.browserState);
@@ -271,7 +306,6 @@ export default function App() {
 
       const initialState = await refreshFullState();
       setBootLoaded(true);
-      // 仅在已通过授权且存在有效代理配置时启动自动跑一次检测
       if (
         !didBootRef.current &&
         initialState.license.authorized &&
@@ -318,6 +352,13 @@ export default function App() {
     );
   }, [matchedReport]);
 
+  // 任一项失败变红（含非关键项红灯或熔断锁定），驱动「一键修复断网」智能动态高亮
+  const hasAnyFailureRed = useMemo(() => {
+    if (circuitBreaker.locked) return true;
+    if (!matchedReport || matchedReport.isRunning) return false;
+    return matchedReport.items.some((item) => item.status === "red");
+  }, [matchedReport, circuitBreaker.locked]);
+
   // 收集当前报告中出现错误/警告的检测项，集中在五盏灯下方展示友好报错与折叠详情
   const itemIssues = useMemo(
     () =>
@@ -326,6 +367,25 @@ export default function App() {
       ),
     [displayItems],
   );
+
+  const openBraveGuideModal = async () => {
+    if (braveStatus?.downloadInfo) {
+      setBraveGuideInfo(braveStatus.downloadInfo);
+      return;
+    }
+    try {
+      const info = await api.getBraveDownloadInfo();
+      setBraveGuideInfo(info);
+    } catch {
+      setBraveGuideInfo({
+        osLabel: IS_MAC ? "macOS" : "Windows",
+        archLabel: "x64",
+        platformLabel: IS_MAC ? "macOS" : "Windows 64位",
+        downloadUrl: "https://brave.com/download/",
+        fallbackUrl: "https://brave.com/download/",
+      });
+    }
+  };
 
   const handleQuickSwitchProxy = async (newId: string) => {
     if (!newId || newId === activeProxyId) return;
@@ -378,17 +438,19 @@ export default function App() {
     force: boolean,
     allowWarnings?: boolean,
   ) => {
+    // 若未完成首次净化，先拦截并弹出首次必做净化窗
+    if (!hasInitialPurified) {
+      setShowPurifyModal(true);
+      return;
+    }
+
     setLaunchingBrowser(true);
     setTopError(null);
     try {
       const outcome = await api.launchBrowser(force, allowWarnings);
       if (outcome.outcome === "launched") {
         const bName =
-          outcome.browser.kind === "brave"
-            ? "Brave"
-            : outcome.browser.kind === "chrome"
-              ? "Chrome"
-              : "自定义浏览器";
+          outcome.browser.kind === "custom" ? "Brave (自定义路径)" : "Brave";
         const curEnvName =
           browserEnvs.find((e) => e.id === activeBrowserEnvId)?.name ??
           "默认环境";
@@ -396,6 +458,8 @@ export default function App() {
           `已安全启动 ${bName} · ${curEnvName}（本地转发端口 127.0.0.1:${outcome.forwarderPort}）`,
         );
         await refreshFullState();
+      } else if (outcome.outcome === "braveMissing") {
+        setBraveGuideInfo(outcome.downloadInfo);
       } else if (outcome.outcome === "needsWarningConfirm") {
         setReport(outcome.report);
         setRiskModalState({
@@ -417,7 +481,7 @@ export default function App() {
     setTopError(null);
     try {
       await api.closeBrowser();
-      showToast("已安全终止浏览器进程树并释放本地转发端口");
+      showToast("已安全终止 Brave 隔离进程树并释放本地转发端口");
       await refreshFullState();
     } catch (err) {
       setTopError(normalizeError(err));
@@ -452,60 +516,83 @@ export default function App() {
     }
   };
 
-  // 计算主启动按钮禁用状态与文案（严格对应需求文档 4.4 & 12.8）
+  const handleCopyQuickDiagnostics = async () => {
+    setTopError(null);
+    try {
+      const text = await api.getDiagnosticReport();
+      await navigator.clipboard.writeText(text);
+      setDiagCopied(true);
+      showToast("已复制脱敏诊断信息（已过滤代理密码与完整授权码）");
+      setTimeout(() => setDiagCopied(false), 2600);
+    } catch (err) {
+      setTopError(normalizeError(err));
+    }
+  };
+
+  // 计算主启动按钮动态配置（含「首次强制净化引导」状态切换）
   const browserBtnConfig = useMemo(() => {
     if (browserState === "running") {
       return {
         disabled: false,
-        isStopAction: true,
+        mode: "stop" as const,
         label: "关闭安全浏览器（隔离保护运行中）",
         subHint:
-          "点击将精准终止安全浏览器隔离进程树并立即释放本地转发端口",
+          "点击将精准终止 Brave 隔离进程树并立即释放本地转发端口",
+      };
+    }
+    if (!hasInitialPurified) {
+      return {
+        disabled: false,
+        mode: "purify_first" as const,
+        label: "第一步：一键净化环境（首次必做）",
+        subHint:
+          "全新安装需先清空本地登录残余并锁定 Brave 禁定位与 WebRTC 防泄露配置，点击后永久解锁启动",
       };
     }
     if (circuitBreaker.locked) {
       return {
         disabled: true,
-        isStopAction: false,
+        mode: "locked" as const,
         label: "安全熔断已触发 · 已锁定启动",
-        subHint: "安全熔断已触发，请先点击上方【重新检测】通过后再启动",
+        subHint: "安全熔断已触发，请先点击上方「重新检测」通过后再启动",
       };
     }
     if (!activeProxy) {
       return {
         disabled: true,
-        isStopAction: false,
-        label: "启动安全浏览器",
-        subHint: "请先添加并保存真实代理配置",
+        mode: "disabled" as const,
+        label: "启动安全浏览器访问 Claude",
+        subHint: "请先添加并保存真实 SOCKS5 代理配置",
       };
     }
     if (checking || launchingBrowser || browserState === "launching") {
       return {
         disabled: true,
-        isStopAction: false,
+        mode: "busy" as const,
         label: launchingBrowser
           ? "正在执行启动前安全预检..."
           : "正在执行五项检测...",
-        subHint: "请等待检测完成后启动",
+        subHint: "请等待安全检测完成后自动启动 Brave",
       };
     }
     if (hasKnownCriticalRed) {
       return {
         disabled: true,
-        isStopAction: false,
+        mode: "blocked" as const,
         label: "关键检测项未通过 · 禁止直连启动",
-        subHint: "关键项（01/02/04）存在红灯阻断，请修复代理后点击【重新检测】",
+        subHint: "关键项（01/02/04）存在红灯阻断，请修复代理后点击「重新检测」",
       };
     }
     return {
       disabled: false,
-      isStopAction: false,
+      mode: "launch" as const,
       label: "启动安全浏览器访问 Claude",
       subHint:
-        "自动探测 Brave → Chrome · 出口时区/语言自动对齐 · 禁用 QUIC / WebRTC / 本地 DNS",
+        "强制 Brave 强隔离沙盒 · 自动禁定位 · 出口时区/语言对齐 · 禁用 QUIC / WebRTC / 本地 DNS",
     };
   }, [
     browserState,
+    hasInitialPurified,
     circuitBreaker.locked,
     activeProxy,
     checking,
@@ -516,28 +603,27 @@ export default function App() {
   // 底部巡检状态文案
   const watchdogFooterText = useMemo(() => {
     if (circuitBreaker.locked) {
-      return `🚨 安全熔断锁定中（触发于 ${circuitBreaker.triggeredAt ?? "刚才"}）`;
+      return `安全熔断锁定中（触发于 ${circuitBreaker.triggeredAt ?? "刚才"}）`;
     }
     if (!settings.safeModeEnabled) {
-      return "安全模式：已关闭（建议开启以防掉线直连泄露）";
+      return "安全模式已关闭（建议开启防泄露保护）";
     }
-    if (circuitBreaker.monitoringActive && browserState === "running") {
+    if (circuitBreaker.monitoringActive) {
       const secAgo =
         lastCheckEpochMs !== null
           ? Math.max(0, Math.floor((nowEpochMs - lastCheckEpochMs) / 1000))
           : null;
       const agoStr =
         secAgo !== null
-          ? `${secAgo} 秒前`
+          ? `${secAgo}s 前`
           : (circuitBreaker.lastCheckAt ?? "刚刚");
-      return `🛡️ 安全巡检正常 · 上次检测 ${agoStr}（每 ${settings.watchdogIntervalSec} 秒）`;
+      return `巡检守护正常 · 上次 ${agoStr}（每 ${settings.watchdogIntervalSec}s）`;
     }
-    return `安全模式已就绪（每 ${settings.watchdogIntervalSec} 秒巡检 · 随安全浏览器自动激活）`;
+    return `安全模式就绪（每 ${settings.watchdogIntervalSec}s 巡检）`;
   }, [
     circuitBreaker,
     settings.safeModeEnabled,
     settings.watchdogIntervalSec,
-    browserState,
     lastCheckEpochMs,
     nowEpochMs,
   ]);
@@ -545,12 +631,12 @@ export default function App() {
   // 底部转发器状态文案
   const forwarderFooterText = useMemo(() => {
     if (forwarderState.status === "running") {
-      return `🟢 本地转发器运行中 127.0.0.1:${forwarderState.port} · 当前活跃连接 ${forwarderState.activeConnections}`;
+      return `本地转发 127.0.0.1:${forwarderState.port} · 连接 ${forwarderState.activeConnections}`;
     }
     if (forwarderState.status === "tripped") {
-      return "🔴 本地转发器：已紧急熔断断流";
+      return "本地转发：已熔断断流";
     }
-    return "⚪ 本地转发器：已停止（无引用时自动释放端口）";
+    return "本地转发：待命（按需激活）";
   }, [forwarderState]);
 
   const handleSwitchLicense = async () => {
@@ -588,59 +674,66 @@ export default function App() {
 
   return (
     <div className="app-layout">
-      {/* 1. 顶部工具栏 */}
+      {/* 1. 顶部工具栏（右侧双排精对齐） */}
       <header className="header-bar">
         <div className="brand-area">
-          <div className="shield-logo">🛡️</div>
+          <div className="shield-badge">
+            <ShieldIcon size={20} />
+          </div>
           <div className="brand-text">
             <h1 className="brand-title">Claude安全客户端</h1>
             <span className="brand-ver">独立环境隔离 · 代理链路守护</span>
           </div>
         </div>
 
-        <div className="header-controls">
-          <div className="proxy-selector-group">
-            <select
-              className="proxy-select"
-              value={activeProxyId ?? ""}
-              onChange={(e) => void handleQuickSwitchProxy(e.target.value)}
-              disabled={proxies.length === 0}
+        <div className="header-controls-stacked">
+          {/* 上排：代理选择器 + 代理管理 + 安全模式胶囊 */}
+          <div className="header-row">
+            <div className="proxy-selector-group">
+              <select
+                className="proxy-select"
+                value={activeProxyId ?? ""}
+                onChange={(e) => void handleQuickSwitchProxy(e.target.value)}
+                disabled={proxies.length === 0}
+              >
+                {proxies.length === 0 ? (
+                  <option value="">未配置代理节点</option>
+                ) : (
+                  proxies.map((p) => (
+                    <option key={p.id} value={p.id}>
+                      {p.name} ({p.host}:{p.port})
+                    </option>
+                  ))
+                )}
+              </select>
+              <button
+                type="button"
+                className="btn btn-tool btn-secondary"
+                onClick={() =>
+                  setProxyModalMode(proxies.length === 0 ? "create" : "list")
+                }
+              >
+                <ServerIcon size={14} />
+                <span>代理管理</span>
+              </button>
+            </div>
+
+            <label
+              className={`safe-mode-pill tooltip-anchor ${settings.safeModeEnabled ? "on" : "off"}`}
+              data-tooltip="开启后后台每 45 秒巡检出口 IP 与 DNS，掉线或泄露时秒级断流保护"
             >
-              {proxies.length === 0 ? (
-                <option value="">未配置代理节点</option>
-              ) : (
-                proxies.map((p) => (
-                  <option key={p.id} value={p.id}>
-                    {p.name} ({p.host}:{p.port})
-                  </option>
-                ))
-              )}
-            </select>
-            <button
-              type="button"
-              className="btn btn-sm btn-secondary"
-              onClick={() =>
-                setProxyModalMode(proxies.length === 0 ? "create" : "list")
-              }
-            >
-              代理管理
-            </button>
+              <input
+                type="checkbox"
+                checked={settings.safeModeEnabled}
+                onChange={(e) => void handleToggleSafeMode(e.target.checked)}
+              />
+              <span className="pill-dot" />
+              <span>安全模式{settings.safeModeEnabled ? "已开启" : "已关闭"}</span>
+            </label>
           </div>
 
-          <label
-            className={`safe-mode-pill ${settings.safeModeEnabled ? "on" : "off"}`}
-            title="开启后后台持续监测出口 IP 与 DNS，异常掉线或泄露时秒级断流并关闭安全浏览器"
-          >
-            <input
-              type="checkbox"
-              checked={settings.safeModeEnabled}
-              onChange={(e) => void handleToggleSafeMode(e.target.checked)}
-            />
-            <span className="pill-dot" />
-            <span>安全模式{settings.safeModeEnabled ? "已开启" : "已关闭"}</span>
-          </label>
-
-          <div className="nav-icon-btns">
+          {/* 下排：授权胶囊 + 设置 + 日志 + 一键净化环境（琥珀金微着色） */}
+          <div className="header-row">
             <div
               className="license-user-pill"
               title={`授权用户：${license.holderName ?? ""} (${license.holderPhone ?? ""})${
@@ -649,14 +742,15 @@ export default function App() {
                   : ` · 到期日：${license.expiresAt ?? "-"}`
               }`}
             >
-              <span>🔑 {license.holderName}</span>
+              <KeyIcon size={12} />
+              <span>{license.holderName}</span>
               <span
                 className={
                   !license.isPermanent &&
                   license.daysRemaining !== null &&
                   license.daysRemaining <= 3
-                    ? "license-days-soon"
-                    : undefined
+                    ? "license-days-soon tabular-nums"
+                    : "tabular-nums"
                 }
               >
                 ·{" "}
@@ -675,41 +769,50 @@ export default function App() {
                 切换
               </button>
             </div>
-            <button
-              type="button"
-              className="btn btn-sm btn-ghost"
-              onClick={() => setShowSettingsModal(true)}
-            >
-              设置
-            </button>
-            <button
-              type="button"
-              className="btn btn-sm btn-ghost"
-              onClick={() => setShowLogModal(true)}
-            >
-              日志
-            </button>
-            <button
-              type="button"
-              className="btn btn-sm btn-ghost"
-              onClick={() => setShowResetModal(true)}
-            >
-              重置环境
-            </button>
+
+            <div className="nav-icon-btns">
+              <button
+                type="button"
+                className="btn btn-tool btn-ghost"
+                onClick={() => setShowSettingsModal(true)}
+              >
+                <SettingsIcon size={14} />
+                <span>设置</span>
+              </button>
+              <button
+                type="button"
+                className="btn btn-tool btn-ghost"
+                onClick={() => setShowLogModal(true)}
+              >
+                <FileTextIcon size={14} />
+                <span>日志</span>
+              </button>
+              <button
+                type="button"
+                className={`btn btn-tool btn-purify tooltip-anchor ${
+                  !hasInitialPurified ? "btn-purify-attention" : ""
+                }`}
+                data-tooltip="换号或首次安装前点我，清空本地残余痕迹"
+                onClick={() => setShowPurifyModal(true)}
+              >
+                <SparklesIcon size={14} />
+                <span>一键净化环境</span>
+              </button>
+            </div>
           </div>
         </div>
       </header>
 
-      {/* 主体内容滚动区 */}
+      {/* 主体内容区 */}
       <main className="main-scroll">
-        {/* 2. 条件置顶：安全熔断红色锁定横幅（需求文档 9.2） */}
+        {/* 2. 条件置顶：安全熔断红色锁定横幅 */}
         {circuitBreaker.locked && (
           <section className="circuit-locked-banner">
             <div className="locked-banner-left">
-              <div className="locked-badge">🚨 安全自动熔断锁定态</div>
+              <div className="locked-badge">安全自动熔断锁定态</div>
               <div className="locked-desc">
                 {circuitBreaker.reason ??
-                  "检测到代理连接断开或潜在泄露，已强制关闭安全浏览器并切断转发器流量。请确认代理恢复后点击右侧【重新检测】解锁。"}
+                  "检测到代理连接断开或潜在泄露，已强制关闭安全浏览器并切断转发器流量。请确认代理恢复后点击右侧「立即重新检测」解锁。"}
               </div>
             </div>
             <button
@@ -718,7 +821,8 @@ export default function App() {
               disabled={checking || !activeProxy}
               onClick={() => void triggerChecks()}
             >
-              {checking ? "正在重检..." : "立即重新检测"}
+              <RefreshIcon size={14} />
+              <span>{checking ? "正在重检..." : "立即重新检测"}</span>
             </button>
           </section>
         )}
@@ -740,17 +844,23 @@ export default function App() {
         )}
 
         {/* Toast 轻提示 */}
-        {toastMessage && <div className="toast-banner">✓ {toastMessage}</div>}
+        {toastMessage && (
+          <div className="toast-banner">
+            <CheckIcon size={14} />
+            <span>{toastMessage}</span>
+          </div>
+        )}
 
         {/* 顶层操作报错横幅 */}
         {topError && (
           <ErrorBanner
             error={topError}
             onDismiss={() => setTopError(null)}
+            onOpenBraveGuide={() => void openBraveGuideModal()}
           />
         )}
 
-        {/* 3. 核心检测区：五盏灯仪表盘（继承 v1 经典布局） */}
+        {/* 3. 核心检测区：五项安全检测卡片 */}
         <section className="panel-card">
           <div className="panel-head">
             <div>
@@ -763,23 +873,26 @@ export default function App() {
                 ) : (
                   <>
                     <span className="metric-chip">
-                      出口 IP：
-                      <strong>{matchedReport?.exitIp ?? "待获取"}</strong>
+                      出口 IP
+                      <strong className="tabular-nums">
+                        {matchedReport?.exitIp ?? "待获取"}
+                      </strong>
                     </span>
                     <span className="metric-chip">
-                      归属国家：
+                      归属国家
                       <strong>
                         {matchedReport?.countryDisplay ?? "待获取"}
                       </strong>
                     </span>
                     {matchedReport?.isp && (
                       <span className="metric-chip">
-                        运营商：<strong>{matchedReport.isp}</strong>
+                        运营商
+                        <strong>{matchedReport.isp}</strong>
                       </span>
                     )}
                     <span className="metric-chip">
-                      风险分：
-                      <strong>
+                      风险分
+                      <strong className="tabular-nums">
                         {matchedReport?.riskScore !== null &&
                         matchedReport?.riskScore !== undefined
                           ? `${matchedReport.riskScore} / 100`
@@ -792,22 +905,35 @@ export default function App() {
             </div>
 
             <div className="btn-row">
+              <button
+                type="button"
+                className={`btn btn-tool btn-repair tooltip-anchor ${
+                  hasAnyFailureRed ? "btn-repair-urgent" : ""
+                }`}
+                data-tooltip="微信断连、国内网页打不开时点我恢复"
+                onClick={() => setShowRepairModal(true)}
+              >
+                <WifiWrenchIcon size={14} />
+                <span>一键修复断网</span>
+              </button>
+
               {checking ? (
                 <button
                   type="button"
-                  className="btn btn-secondary btn-recheck"
+                  className="btn btn-tool btn-secondary btn-recheck"
                   onClick={() => void api.cancelChecks()}
                 >
-                  取消检测
+                  <span>取消检测</span>
                 </button>
               ) : (
                 <button
                   type="button"
-                  className="btn btn-secondary btn-recheck"
+                  className="btn btn-tool btn-secondary btn-recheck"
                   disabled={!activeProxy}
                   onClick={() => void triggerChecks()}
                 >
-                  重新检测
+                  <RefreshIcon size={14} />
+                  <span>重新检测</span>
                 </button>
               )}
             </div>
@@ -833,11 +959,13 @@ export default function App() {
                     className={`light-card status-${item.status}`}
                   >
                     <div className="light-card-top">
-                      <span className="light-index">0{item.index}</span>
+                      <span className="light-index tabular-nums">
+                        0{item.index}
+                      </span>
                       <span
                         className={`critical-tag ${item.critical ? "crit" : "warn"}`}
                       >
-                        {item.critical ? "关键阻断" : "风险提示"}
+                        {item.critical ? "关键" : "参考"}
                       </span>
                     </div>
 
@@ -846,13 +974,20 @@ export default function App() {
                       <span className="light-name">{item.title}</span>
                     </div>
 
-                    <div className="light-status-badge">
-                      {statusLabelText(item.status)}
-                      {item.latencyMs !== null ? ` · ${item.latencyMs}ms` : ""}
+                    <div
+                      className={`light-conclusion status-text-${item.status}`}
+                      title={item.summary}
+                    >
+                      {item.status === "pending" || item.status === "checking"
+                        ? statusLabelText(item.status)
+                        : item.summary}
                     </div>
 
-                    <div className="light-summary" title={item.summary}>
-                      {item.summary}
+                    <div className="light-meta tabular-nums">
+                      <span>{statusLabelText(item.status)}</span>
+                      {item.latencyMs !== null && (
+                        <span>· {item.latencyMs}ms</span>
+                      )}
                     </div>
                   </div>
                 ))}
@@ -870,6 +1005,7 @@ export default function App() {
                           technicalDetail: it.error.technicalDetail,
                         }}
                         variant={it.status === "red" ? "danger" : "warning"}
+                        onOpenBraveGuide={() => void openBraveGuideModal()}
                       />
                     ) : null,
                   )}
@@ -879,17 +1015,20 @@ export default function App() {
           )}
         </section>
 
-        {/* 4. 操作与启动控制区 */}
+        {/* 4. 底部左右等高双卡片：主入口 + 扩展工具 */}
         <section className="launch-grid">
           <div className="panel-card launch-primary-card">
             <div className="launch-head">
               <div className="launch-head-top">
-                <h3>安全隔离浏览器（推荐主入口）</h3>
+                <h3 className="card-title-row">
+                  <GlobeShieldIcon size={16} className="text-blue" />
+                  <span>安全隔离浏览器（推荐主入口）</span>
+                </h3>
                 <select
                   className="env-select"
                   value={activeBrowserEnvId}
                   disabled={browserState === "running" || launchingBrowser}
-                  title="切换不同 Claude 账号专属的浏览器隔离目录（Cookie 与本地缓存完全物理隔离）"
+                  title="切换不同 Claude 账号专属的 Brave 独立沙盒目录（Cookie 与本地缓存完全物理隔离）"
                   onChange={(e) => {
                     const val = e.target.value;
                     if (val === "__create_new__") {
@@ -914,33 +1053,45 @@ export default function App() {
               <button
                 type="button"
                 className={`btn btn-hero ${
-                  browserBtnConfig.isStopAction
+                  browserBtnConfig.mode === "stop"
                     ? "btn-stop-browser"
-                    : "btn-launch-browser"
+                    : browserBtnConfig.mode === "purify_first"
+                      ? "btn-purify-hero"
+                      : "btn-apple-accent"
                 }`}
                 disabled={browserBtnConfig.disabled}
                 onClick={() => {
-                  if (browserBtnConfig.isStopAction) {
+                  if (browserBtnConfig.mode === "stop") {
                     void handleCloseBrowser();
+                  } else if (browserBtnConfig.mode === "purify_first") {
+                    setShowPurifyModal(true);
                   } else {
                     void executeLaunchBrowser(false);
                   }
                 }}
               >
-                {browserBtnConfig.label}
+                {browserBtnConfig.mode === "purify_first" ? (
+                  <SparklesIcon size={16} />
+                ) : browserBtnConfig.mode === "stop" ? (
+                  <PowerIcon size={16} />
+                ) : (
+                  <GlobeShieldIcon size={16} />
+                )}
+                <span>{browserBtnConfig.label}</span>
               </button>
             </div>
 
             <div className="secondary-force-row">
               <span className="muted-hint">
-                所有流量统一经本地回环转发器透传 · 不同代理登录态完全物理隔离
+                所有流量统一经本地回环转发 · 不同节点与账号沙盒完全物理隔离
               </span>
-              {!circuitBreaker.locked &&
+              {hasInitialPurified &&
+                !circuitBreaker.locked &&
                 browserState !== "running" &&
                 activeProxy && (
                   <button
                     type="button"
-                    className="btn-link danger-link whitespace-nowrap"
+                    className="force-bypass-link whitespace-nowrap"
                     disabled={launchingBrowser}
                     onClick={() =>
                       setRiskModalState({
@@ -956,67 +1107,123 @@ export default function App() {
           </div>
 
           <div className="panel-card launch-tools-card">
-            <h3>扩展工具安全代理注入</h3>
-            <div className="tool-block">
-              <div className="tool-info">
-                <strong>启动 Claude Code (CLI)</strong>
-                <span>独立终端自动注入 HTTP/HTTPS_PROXY 环境变量</span>
+            <div>
+              <h3 className="card-title-row">
+                <TerminalIcon size={16} className="text-muted-icon" />
+                <span>扩展工具安全代理注入</span>
+              </h3>
+            </div>
+
+            <div className="tools-body">
+              <div className="tool-block">
+                <div className="tool-info">
+                  <strong>启动 Claude Code (CLI)</strong>
+                  <span>独立终端自动注入 HTTP/HTTPS_PROXY 环境变量</span>
+                </div>
+                <div className="tool-cli-controls">
+                  <input
+                    type="text"
+                    className="form-input form-input-sm"
+                    placeholder="可选工作目录（留空默认用户主目录）"
+                    value={cliWorkdir}
+                    onChange={(e) => setCliWorkdir(e.target.value)}
+                  />
+                  <button
+                    type="button"
+                    className="btn btn-sm btn-secondary tool-action-btn"
+                    disabled={
+                      !activeProxy ||
+                      circuitBreaker.locked ||
+                      toolBusy === "cli"
+                    }
+                    onClick={() => void handleLaunchCli()}
+                  >
+                    <TerminalIcon size={13} />
+                    <span>{toolBusy === "cli" ? "启动中..." : "启动 CLI"}</span>
+                  </button>
+                </div>
               </div>
-              <div className="tool-cli-controls">
-                <input
-                  type="text"
-                  className="form-input form-input-sm"
-                  placeholder="可选工作目录（留空默认用户主目录）"
-                  value={cliWorkdir}
-                  onChange={(e) => setCliWorkdir(e.target.value)}
-                />
+
+              <div className="tool-divider" />
+
+              <div className="tool-block row-between">
+                <div className="tool-info">
+                  <strong>启动 Claude 桌面客户端</strong>
+                  <span>
+                    {IS_MAC
+                      ? "自动探测 /Applications/Claude.app · 注入安全代理转发参数"
+                      : "兼容官方 MSIX 与独立桌面版 · 自动注入安全代理转发参数"}
+                  </span>
+                </div>
                 <button
                   type="button"
                   className="btn btn-sm btn-secondary tool-action-btn"
                   disabled={
                     !activeProxy ||
                     circuitBreaker.locked ||
-                    toolBusy === "cli"
+                    toolBusy === "desktop"
                   }
-                  onClick={() => void handleLaunchCli()}
+                  onClick={() => void handleLaunchDesktop()}
                 >
-                  {toolBusy === "cli" ? "启动中..." : "启动 CLI"}
+                  <MonitorIcon size={13} />
+                  <span>
+                    {toolBusy === "desktop" ? "启动中..." : "启动桌面端"}
+                  </span>
                 </button>
               </div>
-            </div>
-
-            <div className="tool-divider" />
-
-            <div className="tool-block row-between">
-              <div className="tool-info">
-                <strong>启动 Claude 桌面客户端</strong>
-                <span>
-                  {IS_MAC
-                    ? "自动探测 /Applications/Claude.app · 注入安全代理转发参数"
-                    : "兼容官方 MSIX 与独立桌面版 · 自动注入安全代理转发参数"}
-                </span>
-              </div>
-              <button
-                type="button"
-                className="btn btn-sm btn-secondary tool-action-btn"
-                disabled={
-                  !activeProxy ||
-                  circuitBreaker.locked ||
-                  toolBusy === "desktop"
-                }
-                onClick={() => void handleLaunchDesktop()}
-              >
-                {toolBusy === "desktop" ? "启动中..." : "启动桌面端"}
-              </button>
             </div>
           </div>
         </section>
       </main>
 
-      {/* 5. 底部常驻实时状态栏（需求文档 6.3） */}
+      {/* 5. 底部常驻状态栏（左：转发器 & 巡检态 | 右：防封须知 & 一键复制脱敏诊断信息） */}
       <footer className="status-footer">
-        <div className="footer-item">{forwarderFooterText}</div>
-        <div className="footer-item">{watchdogFooterText}</div>
+        <div className="footer-status-group tabular-nums">
+          <span className="footer-item">
+            <span
+              className={`status-dot ${
+                forwarderState.status === "running"
+                  ? "dot-green"
+                  : forwarderState.status === "tripped"
+                    ? "dot-red"
+                    : "dot-gray"
+              }`}
+            />
+            <span>{forwarderFooterText}</span>
+          </span>
+          <span className="footer-sep">·</span>
+          <span className="footer-item">
+            <span
+              className={`status-dot ${
+                circuitBreaker.locked
+                  ? "dot-red"
+                  : settings.safeModeEnabled
+                    ? "dot-green"
+                    : "dot-amber"
+              }`}
+            />
+            <span>{watchdogFooterText}</span>
+          </span>
+        </div>
+
+        <div className="footer-action-group">
+          <button
+            type="button"
+            className="btn-footer-ghost"
+            onClick={() => setShowAntiBanModal(true)}
+          >
+            <BookShieldIcon size={13} />
+            <span>防封须知</span>
+          </button>
+          <button
+            type="button"
+            className={`btn-footer-ghost ${diagCopied ? "copied" : ""}`}
+            onClick={() => void handleCopyQuickDiagnostics()}
+          >
+            {diagCopied ? <CheckIcon size={13} /> : <CopyIcon size={13} />}
+            <span>{diagCopied ? "已复制诊断信息" : "复制诊断信息"}</span>
+          </button>
+        </div>
       </footer>
 
       {/* 6. 弹窗层 */}
@@ -1042,18 +1249,46 @@ export default function App() {
         <LogViewerModal onClose={() => setShowLogModal(false)} />
       )}
 
-      {showResetModal && (
-        <ResetEnvModal
+      {showPurifyModal && (
+        <PurifyEnvModal
+          isFirstTimeGuide={!hasInitialPurified}
           browserRunning={browserState === "running"}
-          onClose={() => setShowResetModal(false)}
-          onResetDone={async (msg) => {
-            showToast(msg);
-            const st = await refreshFullState();
-            if (!st.activeProxyId) {
-              setReport(null);
+          activeProxyName={activeProxy?.name ?? null}
+          onClose={() => setShowPurifyModal(false)}
+          onPurified={async (summary: PurifySummary) => {
+            setHasInitialPurified(summary.hasInitialPurified);
+            showToast(summary.headline);
+            await refreshFullState();
+          }}
+        />
+      )}
+
+      {showRepairModal && (
+        <NetworkRepairModal
+          onClose={() => setShowRepairModal(false)}
+          onRepaired={(res: NetworkRepairResult) => {
+            void refreshFullState();
+            if (res.connectivityOk && !res.cancelledByUser) {
+              showToast("系统代理已重置，微信与国内网页恢复畅通");
             }
           }}
         />
+      )}
+
+      {braveGuideInfo && (
+        <BraveGuideModal
+          initialDownloadInfo={braveGuideInfo}
+          onClose={() => setBraveGuideInfo(null)}
+          onBraveReady={(nextStatus) => {
+            setBraveStatus(nextStatus);
+            showToast("已检测到 Brave 安全浏览器，亮绿灯放行");
+            void refreshFullState();
+          }}
+        />
+      )}
+
+      {showAntiBanModal && (
+        <AntiBanGuideModal onClose={() => setShowAntiBanModal(false)} />
       )}
 
       {showSettingsModal && (
@@ -1062,7 +1297,8 @@ export default function App() {
           onClose={() => setShowSettingsModal(false)}
           onSaved={(newSettings) => {
             setSettings(newSettings);
-            showToast("安全与浏览器设置已保存生效");
+            showToast("安全与 Brave 浏览器设置已保存生效");
+            void refreshFullState();
           }}
         />
       )}

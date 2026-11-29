@@ -18,8 +18,9 @@ use claude_safe_lite_lib::browser_launcher::Win32ProcessJob;
 #[cfg(unix)]
 use claude_safe_lite_lib::browser_launcher::UnixProcessGroup;
 use claude_safe_lite_lib::browser_launcher::{
-    build_hardened_browser_args, detect_browser, map_country_to_iana_timezone, BrowserKind,
-    BrowserLauncher,
+    build_hardened_browser_args, check_brave_status, detect_browser,
+    ensure_brave_privacy_preferences, get_brave_download_info, map_country_to_iana_timezone,
+    BrowserKind, BrowserLauncher,
 };
 use claude_safe_lite_lib::checker::{CheckEndpointsConfig, Checker};
 use claude_safe_lite_lib::forwarder::{ForwarderManager, LeaseOwner};
@@ -28,7 +29,10 @@ use claude_safe_lite_lib::proxy_store::{ProxyStore, ResolvedUpstreamProxy, SaveP
 use claude_safe_lite_lib::socks5::{
     ATYP_DOMAIN, ATYP_IPV4, AUTH_METHOD_NONE, CMD_CONNECT, REP_SUCCEEDED, SOCKS5_VERSION,
 };
-use claude_safe_lite_lib::tool_launcher::{execute_reset_environment, ResetEnvOptions};
+use claude_safe_lite_lib::tool_launcher::{
+    execute_purify_environment_isolated_for_test, execute_reset_environment,
+    purify_claude_cli_auth_in_home, PurifyEnvOptions, ResetEnvOptions,
+};
 use claude_safe_lite_lib::watchdog::{TripKind, Watchdog, WatchdogAlertPayload};
 
 fn temp_test_dir(tag: &str) -> PathBuf {
@@ -536,6 +540,151 @@ async fn test_reset_environment_safety_interception_and_selective_clean() {
     assert!(res.message.contains("全部浏览器隔离目录"));
     assert!(!profile_dir.join("Cookies").exists());
     assert_eq!(store.list_proxies().0.len(), 1, "未勾选清除代理时必须保留代理配置");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_brave_privacy_preferences_and_download_info() {
+    let dir = temp_test_dir("brave_prefs");
+    let profile_dir = dir.join("sandbox").join("node_a");
+    let default_dir = profile_dir.join("Default");
+    fs::create_dir_all(&default_dir).unwrap();
+
+    // 预置用户其它偏好项，确保无损合并
+    fs::write(
+        default_dir.join("Preferences"),
+        r#"{"custom_user_key":"keep_me","profile":{"name":"Isolated"}}"#,
+    )
+    .unwrap();
+
+    ensure_brave_privacy_preferences(&profile_dir).unwrap();
+
+    let raw = fs::read_to_string(default_dir.join("Preferences")).unwrap();
+    let parsed: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(parsed["custom_user_key"], "keep_me");
+    assert_eq!(parsed["profile"]["name"], "Isolated");
+    assert_eq!(
+        parsed["profile"]["default_content_setting_values"]["geolocation"],
+        2
+    );
+    assert_eq!(
+        parsed["profile"]["managed_default_content_settings"]["geolocation"],
+        2
+    );
+    assert_eq!(
+        parsed["webrtc"]["ip_handling_policy"],
+        "disable_non_proxied_udp"
+    );
+    assert_eq!(parsed["webrtc"]["nonproxied_udp_enabled"], false);
+    assert_eq!(parsed["browser"]["check_default_browser"], false);
+
+    let dl = get_brave_download_info();
+    assert!(dl.download_url.starts_with("https://"));
+    assert!(!dl.platform_label.is_empty());
+
+    let st = check_brave_status(None);
+    assert_eq!(st.download_info.download_url, dl.download_url);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_purify_environment_and_cli_whitelist_protection() {
+    let dir = temp_test_dir("purify_env");
+    let logger = Arc::new(Logger::new(&dir).unwrap());
+    let store = ProxyStore::load_or_init(dir.clone(), logger.clone()).unwrap();
+    let browser_launcher = BrowserLauncher::new(logger.clone());
+
+    let node1 = store
+        .save_proxy(SaveProxyInput {
+            id: None,
+            name: "节点一（当前选中）".to_string(),
+            host: "198.51.100.11".to_string(),
+            port: 1080,
+            auth_enabled: false,
+            username: String::new(),
+            password: None,
+        })
+        .unwrap();
+    let node2 = store
+        .save_proxy(SaveProxyInput {
+            id: None,
+            name: "节点二（多号隔离保护）".to_string(),
+            host: "198.51.100.12".to_string(),
+            port: 1080,
+            auth_enabled: false,
+            username: String::new(),
+            password: None,
+        })
+        .unwrap();
+
+    let p1_dir = store.profile_dir_for(&node1.id);
+    let p2_dir = store.profile_dir_for(&node2.id);
+    fs::create_dir_all(&p1_dir).unwrap();
+    fs::create_dir_all(&p2_dir).unwrap();
+    fs::write(p1_dir.join("Cookies"), b"cookie-node1").unwrap();
+    fs::write(p2_dir.join("Cookies"), b"cookie-node2").unwrap();
+
+    // 默认选项净化：仅清空当前节点（隔离模式下不触碰宿主机官方桌面端），保护节点二与永久配置区
+    let summary = execute_purify_environment_isolated_for_test(
+        &PurifyEnvOptions {
+            clean_current_node_and_desktop: true,
+            clean_all_nodes_sandbox: false,
+            reset_claude_cli_auth: false,
+        },
+        &browser_launcher,
+        &store,
+        &logger,
+    )
+    .unwrap();
+
+    assert!(summary.has_initial_purified);
+    assert!(store.has_initial_purified());
+    assert!(!p1_dir.join("Cookies").exists(), "当前节点旧缓存必须清空");
+    assert!(
+        p1_dir.join("Default").join("Preferences").is_file(),
+        "净化后必须自动重建并写入 Brave 隐私防泄露配置"
+    );
+    assert!(p2_dir.join("Cookies").is_file(), "未勾选清理全部节点时必须保护其他账号沙盒");
+    assert_eq!(store.list_proxies().0.len(), 2, "永久配置区代理节点绝不可被删除");
+
+    // 验证 Claude CLI 认证白名单清理：严禁触碰 CLAUDE.md、settings.json、rules/ 等自定义文件
+    let fake_home = dir.join("fake_home");
+    let dot_claude = fake_home.join(".claude");
+    fs::create_dir_all(dot_claude.join("rules")).unwrap();
+    fs::create_dir_all(dot_claude.join("commands")).unwrap();
+    fs::create_dir_all(dot_claude.join("statsig")).unwrap();
+    fs::create_dir_all(dot_claude.join("session-env")).unwrap();
+
+    fs::write(dot_claude.join(".credentials.json"), b"secret-token").unwrap();
+    fs::write(dot_claude.join("statsig").join("cache.json"), b"{}").unwrap();
+    fs::write(dot_claude.join("CLAUDE.md"), b"# My Custom Rules").unwrap();
+    fs::write(dot_claude.join("settings.json"), b"{\"theme\":\"dark\"}").unwrap();
+    fs::write(dot_claude.join("rules").join("user.md"), b"keep").unwrap();
+    fs::write(dot_claude.join("commands").join("cmd.md"), b"keep").unwrap();
+    fs::write(
+        fake_home.join(".claude.json"),
+        r#"{"oauthAccount":{"email":"a@b.com"},"userID":"uid-1","mcpServers":{"s1":{}},"theme":"dark"}"#,
+    )
+    .unwrap();
+
+    let (cli_cleaned, _warns) = purify_claude_cli_auth_in_home(&fake_home, false, &logger);
+    assert!(!cli_cleaned.is_empty());
+    assert!(!dot_claude.join(".credentials.json").exists());
+    assert!(!dot_claude.join("statsig").exists());
+    assert!(!dot_claude.join("session-env").exists());
+    assert!(dot_claude.join("CLAUDE.md").is_file(), "严禁删除 CLAUDE.md");
+    assert!(dot_claude.join("settings.json").is_file(), "严禁删除 settings.json");
+    assert!(dot_claude.join("rules").join("user.md").is_file(), "严禁删除 rules/");
+    assert!(dot_claude.join("commands").join("cmd.md").is_file(), "严禁删除 commands/");
+
+    let claude_json: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(fake_home.join(".claude.json")).unwrap()).unwrap();
+    assert!(claude_json.get("oauthAccount").is_none());
+    assert!(claude_json.get("userID").is_none());
+    assert!(claude_json.get("mcpServers").is_some(), "必须保留用户 mcpServers 配置");
+    assert_eq!(claude_json["theme"], "dark");
 
     let _ = fs::remove_dir_all(&dir);
 }

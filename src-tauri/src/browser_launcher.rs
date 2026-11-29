@@ -1,7 +1,7 @@
 //! 安全浏览器探测、防泄露参数注入与跨平台进程树隔离管控模块（BrowserLauncher）
 //!
-//! 核心安全机制（需求文档 4.2 + macOS 跨平台原生扩展）：
-//! 1. 探测优先级：手动指定路径（macOS 支持直接指定 `.app` 应用包或内部二进制） → Brave → Chrome（完全不含 Edge/Safari）；
+//! 核心安全机制（v2.1 强制 Brave 强隔离版）：
+//! 1. 探测优先级：手动指定 Brave 路径（macOS 支持直接指定 `.app` 应用包或内部二进制） → 自动探测 Brave（彻底移除 Chrome 降级，完全不含 Edge/Safari）；
 //! 2. 路径与参数安全：全程使用 `PathBuf` / `OsString` 与 `Command::arg()`，严禁手动拼接命令行字符串；
 //! 3. 零逃逸进程树隔离与精准强杀：
 //!    - Windows：`CREATE_SUSPENDED` 挂起态创建子进程 → 绑定设置了 `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` 的 Win32 `Job Object` → 恢复主线程；
@@ -20,28 +20,51 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
-use crate::constants::CLAUDE_WEB_URL;
+use crate::constants::{BRAVE_DOWNLOAD_URL, CLAUDE_WEB_URL, PROFILES_DIR_NAME};
+#[cfg(target_os = "macos")]
+use crate::constants::{BRAVE_DOWNLOAD_MAC_ARM64, BRAVE_DOWNLOAD_MAC_X64};
+#[cfg(windows)]
+use crate::constants::{BRAVE_DOWNLOAD_WIN_ARM64, BRAVE_DOWNLOAD_WIN_X64};
 use crate::forwarder::ForwarderLease;
 use crate::human_errors::HumanizedError;
 use crate::logger::{LogKind, Logger};
 
-/// 浏览器类型标识
+/// 浏览器类型标识（强制仅支持 Brave）
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum BrowserKind {
     Custom,
     Brave,
-    Chrome,
 }
 
 impl BrowserKind {
     pub fn display_name(self) -> &'static str {
         match self {
-            BrowserKind::Custom => "自定义浏览器",
+            BrowserKind::Custom => "自定义 Brave 浏览器",
             BrowserKind::Brave => "Brave",
-            BrowserKind::Chrome => "Google Chrome",
         }
     }
+}
+
+/// Brave 官方架构直链下载信息
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BraveDownloadInfo {
+    pub os_label: String,
+    pub arch_label: String,
+    pub platform_label: String,
+    pub download_url: String,
+    pub fallback_url: String,
+}
+
+/// 当前本机 Brave 检测结果
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BraveDetectionStatus {
+    pub installed: bool,
+    pub kind: Option<BrowserKind>,
+    pub path: Option<String>,
+    pub download_info: BraveDownloadInfo,
 }
 
 /// 探测到的可用浏览器可执行文件信息
@@ -389,7 +412,7 @@ impl PlatformSandbox {
 }
 
 // ============================================================================
-// 跨平台浏览器路径解析与探测（手动路径 → Brave → Chrome，完全不含 Edge / Safari）
+// 跨平台 Brave 浏览器路径解析与探测（强制仅支持 Brave，绝不降级 Chrome / Edge / Safari）
 // ============================================================================
 
 /// 解析浏览器可执行文件真实路径：
@@ -412,11 +435,9 @@ pub fn resolve_browser_executable_path(raw_path: &Path) -> Option<PathBuf> {
         if is_app_bundle && raw_path.is_dir() {
             let macos_bin_dir = raw_path.join("Contents").join("MacOS");
             if macos_bin_dir.is_dir() {
-                for preferred in ["Brave Browser", "Google Chrome", "Chromium"] {
-                    let cand = macos_bin_dir.join(preferred);
-                    if cand.is_file() {
-                        return Some(cand);
-                    }
+                let brave_bin = macos_bin_dir.join("Brave Browser");
+                if brave_bin.is_file() {
+                    return Some(brave_bin);
                 }
                 if let Ok(entries) = fs::read_dir(&macos_bin_dir) {
                     for entry in entries.flatten() {
@@ -433,7 +454,86 @@ pub fn resolve_browser_executable_path(raw_path: &Path) -> Option<PathBuf> {
     None
 }
 
-/// 按「手动指定路径 → Brave → Chrome」顺序探测可用浏览器可执行文件
+/// 自动识别当前操作系统与 CPU 架构，返回 Brave 官方直链下载地址
+pub fn get_brave_download_info() -> BraveDownloadInfo {
+    #[cfg(windows)]
+    {
+        let is_arm64 = cfg!(target_arch = "aarch64");
+        let (arch_label, platform_label, download_url) = if is_arm64 {
+            ("arm64", "Windows ARM64", BRAVE_DOWNLOAD_WIN_ARM64)
+        } else {
+            ("x64", "Windows 64位", BRAVE_DOWNLOAD_WIN_X64)
+        };
+        BraveDownloadInfo {
+            os_label: "Windows".to_string(),
+            arch_label: arch_label.to_string(),
+            platform_label: platform_label.to_string(),
+            download_url: download_url.to_string(),
+            fallback_url: BRAVE_DOWNLOAD_URL.to_string(),
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let is_arm64 = if cfg!(target_arch = "aarch64") {
+            true
+        } else {
+            Command::new("/usr/sbin/sysctl")
+                .args(["-n", "hw.optional.arm64"])
+                .stdin(Stdio::null())
+                .stderr(Stdio::null())
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+                .map(|o| String::from_utf8_lossy(&o.stdout).trim() == "1")
+                .unwrap_or(false)
+        };
+        let (arch_label, platform_label, download_url) = if is_arm64 {
+            ("arm64", "macOS Apple Silicon (M系列)", BRAVE_DOWNLOAD_MAC_ARM64)
+        } else {
+            ("x86_64", "macOS Intel", BRAVE_DOWNLOAD_MAC_X64)
+        };
+        BraveDownloadInfo {
+            os_label: "macOS".to_string(),
+            arch_label: arch_label.to_string(),
+            platform_label: platform_label.to_string(),
+            download_url: download_url.to_string(),
+            fallback_url: BRAVE_DOWNLOAD_URL.to_string(),
+        }
+    }
+
+    #[cfg(all(not(windows), not(target_os = "macos")))]
+    {
+        BraveDownloadInfo {
+            os_label: std::env::consts::OS.to_string(),
+            arch_label: std::env::consts::ARCH.to_string(),
+            platform_label: format!("{} ({})", std::env::consts::OS, std::env::consts::ARCH),
+            download_url: BRAVE_DOWNLOAD_URL.to_string(),
+            fallback_url: BRAVE_DOWNLOAD_URL.to_string(),
+        }
+    }
+}
+
+/// 静默检测当前系统 Brave 浏览器安装状态（用于 UI 启动/状态检查与零打扰引导）
+pub fn check_brave_status(custom_path: Option<&str>) -> BraveDetectionStatus {
+    let download_info = get_brave_download_info();
+    match detect_browser(custom_path, None) {
+        Ok(detected) => BraveDetectionStatus {
+            installed: true,
+            kind: Some(detected.kind),
+            path: Some(detected.path.to_string_lossy().to_string()),
+            download_info,
+        },
+        Err(_) => BraveDetectionStatus {
+            installed: false,
+            kind: None,
+            path: None,
+            download_info,
+        },
+    }
+}
+
+/// 按「手动指定 Brave 路径 → 自动探测 Brave」顺序探测可用 Brave 可执行文件（已彻底移除 Chrome 降级逻辑）
 pub fn detect_browser(
     custom_path: Option<&str>,
     logger: Option<&Logger>,
@@ -450,8 +550,8 @@ pub fn detect_browser(
             }
             return Err(HumanizedError::new(
                 "CUSTOM_BROWSER_INVALID",
-                "设置中手动指定的浏览器路径不存在 → 请在设置页重新选择有效浏览器（或清空以使用自动探测）",
-                format!("Custom browser path not found: {}", trimmed),
+                "设置中手动指定的 Brave 路径不存在 → 请重新选择有效 Brave 路径（或清空以使用自动探测）",
+                format!("Custom Brave path not found: {}", trimmed),
                 logger,
             ));
         }
@@ -472,20 +572,6 @@ pub fn detect_browser(
                 path: brave_path,
             });
         }
-
-        if let Some(chrome_path) = probe_windows_browser_candidates(
-            "chrome.exe",
-            &[
-                ("ProgramFiles", r"Google\Chrome\Application\chrome.exe"),
-                ("ProgramFiles(x86)", r"Google\Chrome\Application\chrome.exe"),
-                ("LOCALAPPDATA", r"Google\Chrome\Application\chrome.exe"),
-            ],
-        ) {
-            return Ok(DetectedBrowser {
-                kind: BrowserKind::Chrome,
-                path: chrome_path,
-            });
-        }
     }
 
     #[cfg(target_os = "macos")]
@@ -498,29 +584,18 @@ pub fn detect_browser(
                 path: brave_path,
             });
         }
-
-        if let Some(chrome_path) =
-            probe_macos_app_bundle("Google Chrome.app", "Google Chrome", "com.google.Chrome")
-        {
-            return Ok(DetectedBrowser {
-                kind: BrowserKind::Chrome,
-                path: chrome_path,
-            });
-        }
     }
 
     #[cfg(all(unix, not(target_os = "macos")))]
     {
-        for (bin, kind) in [
-            ("brave-browser", BrowserKind::Brave),
-            ("brave", BrowserKind::Brave),
-            ("google-chrome", BrowserKind::Chrome),
-            ("chromium", BrowserKind::Chrome),
-        ] {
+        for bin in ["brave-browser", "brave"] {
             for dir in ["/usr/bin", "/usr/local/bin", "/snap/bin"] {
                 let p = Path::new(dir).join(bin);
                 if p.is_file() {
-                    return Ok(DetectedBrowser { kind, path: p });
+                    return Ok(DetectedBrowser {
+                        kind: BrowserKind::Brave,
+                        path: p,
+                    });
                 }
             }
         }
@@ -779,6 +854,186 @@ pub fn map_country_to_iana_timezone(country_code: Option<&str>) -> &'static str 
     }
 }
 
+/// 写入或合并 Brave 隔离沙盒 `Default/Preferences` 防泄露隐私策略：
+/// 1. 全局永久禁止地理位置权限 (`geolocation = 2`)，静默拒绝不弹窗；
+/// 2. 锁定 WebRTC 仅允许代理通道 (`disable_non_proxied_udp`)；
+/// 3. 关闭默认浏览器提示 (`check_default_browser = false`)。
+pub fn ensure_brave_privacy_preferences(profile_dir: &Path) -> Result<(), String> {
+    let default_dir = profile_dir.join("Default");
+    fs::create_dir_all(&default_dir)
+        .map_err(|e| format!("创建 Default 配置目录失败: {}", e))?;
+
+    let prefs_path = default_dir.join("Preferences");
+    let mut root_obj = if prefs_path.is_file() {
+        fs::read_to_string(&prefs_path)
+            .ok()
+            .and_then(|txt| serde_json::from_str::<serde_json::Value>(&txt).ok())
+            .and_then(|v| v.as_object().cloned())
+            .unwrap_or_default()
+    } else {
+        serde_json::Map::new()
+    };
+
+    fn ensure_child_object<'a>(
+        map: &'a mut serde_json::Map<String, serde_json::Value>,
+        key: &str,
+    ) -> &'a mut serde_json::Map<String, serde_json::Value> {
+        let need_insert = !matches!(map.get(key), Some(serde_json::Value::Object(_)));
+        if need_insert {
+            map.insert(
+                key.to_string(),
+                serde_json::Value::Object(serde_json::Map::new()),
+            );
+        }
+        map.get_mut(key)
+            .and_then(|v| v.as_object_mut())
+            .expect("inserted object must exist")
+    }
+
+    // 1. profile -> default_content_setting_values & managed_default_content_settings -> geolocation = 2
+    {
+        let profile_map = ensure_child_object(&mut root_obj, "profile");
+        {
+            let dcsv = ensure_child_object(profile_map, "default_content_setting_values");
+            dcsv.insert("geolocation".to_string(), serde_json::json!(2));
+        }
+        {
+            let mdcs = ensure_child_object(profile_map, "managed_default_content_settings");
+            mdcs.insert("geolocation".to_string(), serde_json::json!(2));
+        }
+    }
+
+    // 2. webrtc -> ip_handling_policy = "disable_non_proxied_udp" 等防 IP 泄露锁定
+    {
+        let webrtc_map = ensure_child_object(&mut root_obj, "webrtc");
+        webrtc_map.insert(
+            "ip_handling_policy".to_string(),
+            serde_json::json!("disable_non_proxied_udp"),
+        );
+        webrtc_map.insert("multiple_routes_enabled".to_string(), serde_json::json!(false));
+        webrtc_map.insert("nonproxied_udp_enabled".to_string(), serde_json::json!(false));
+    }
+
+    // 3. browser -> check_default_browser = false
+    {
+        let browser_map = ensure_child_object(&mut root_obj, "browser");
+        browser_map.insert("check_default_browser".to_string(), serde_json::json!(false));
+    }
+
+    let serialized = serde_json::to_string_pretty(&serde_json::Value::Object(root_obj))
+        .map_err(|e| format!("序列化 Brave Preferences 失败: {}", e))?;
+    let tmp_path = default_dir.join("Preferences.tmp");
+    fs::write(&tmp_path, serialized.as_bytes())
+        .map_err(|e| format!("写入 Preferences.tmp 失败: {}", e))?;
+    fs::rename(&tmp_path, &prefs_path)
+        .map_err(|e| format!("替换 Preferences 失败: {}", e))?;
+
+    Ok(())
+}
+
+/// 精准终止「本软件隔离沙盒目录拉起的孤儿 Brave 进程」（严禁波及用户日常打开的默认 Brave 窗口）
+pub fn kill_sandbox_brave_processes(sandbox_root: &Path, logger: &Logger) -> usize {
+    let legacy_profiles_dir = sandbox_root
+        .parent()
+        .map(|p| p.join(PROFILES_DIR_NAME))
+        .unwrap_or_else(|| sandbox_root.to_path_buf());
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
+
+        let sandbox_str = sandbox_root.to_string_lossy().to_string();
+        let legacy_str = legacy_profiles_dir.to_string_lossy().to_string();
+        let ps_script = r#"
+$ErrorActionPreference = 'SilentlyContinue'
+$s1 = $env:CSL_SANDBOX_DIR
+$s2 = $env:CSL_LEGACY_DIR
+$killed = 0
+$procs = Get-CimInstance Win32_Process -Filter "Name='brave.exe'"
+foreach ($p in $procs) {
+  $cmd = $p.CommandLine
+  if ($cmd -and (($s1 -and $cmd.IndexOf($s1, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) -or ($s2 -and $cmd.IndexOf($s2, [System.StringComparison]::OrdinalIgnoreCase) -ge 0))) {
+    Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue
+    $killed++
+  }
+}
+Write-Output $killed
+"#;
+        let out = Command::new("powershell.exe")
+            .args(["-NoProfile", "-NonInteractive", "-Command", ps_script])
+            .env("CSL_SANDBOX_DIR", &sandbox_str)
+            .env("CSL_LEGACY_DIR", &legacy_str)
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output();
+
+        if let Ok(output) = out {
+            let count = String::from_utf8_lossy(&output.stdout)
+                .trim()
+                .parse::<usize>()
+                .unwrap_or(0);
+            if count > 0 {
+                logger.info(
+                    LogKind::Launch,
+                    format!("已精准清理 {} 个孤儿沙盒 Brave 进程（未触碰日常浏览器）", count),
+                );
+            }
+            return count;
+        }
+        0
+    }
+
+    #[cfg(unix)]
+    {
+        let sandbox_str = sandbox_root.to_string_lossy().to_string();
+        let legacy_str = legacy_profiles_dir.to_string_lossy().to_string();
+        let self_pid = std::process::id() as i32;
+        let mut killed = 0usize;
+
+        if let Ok(out) = Command::new("/bin/ps")
+            .args(["-axo", "pid=,args="])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+        {
+            if out.status.success() {
+                let text = String::from_utf8_lossy(&out.stdout);
+                for line in text.lines() {
+                    let trimmed = line.trim_start();
+                    let Some((pid_str, args_str)) = trimmed.split_once(char::is_whitespace) else {
+                        continue;
+                    };
+                    let Ok(pid) = pid_str.trim().parse::<i32>() else {
+                        continue;
+                    };
+                    if pid <= 1 || pid == self_pid {
+                        continue;
+                    }
+                    let args_lower = args_str.to_ascii_lowercase();
+                    let is_brave = args_lower.contains("brave");
+                    let in_our_sandbox = args_str.contains(&sandbox_str)
+                        || (!legacy_str.is_empty() && args_str.contains(&legacy_str));
+                    if is_brave && in_our_sandbox {
+                        let rc = unsafe { libc::kill(pid, libc::SIGKILL) };
+                        if rc == 0 {
+                            killed += 1;
+                        }
+                    }
+                }
+            }
+        }
+        if killed > 0 {
+            logger.info(
+                LogKind::Launch,
+                format!("已精准清理 {} 个孤儿沙盒 Brave 进程（未触碰日常浏览器）", killed),
+            );
+        }
+        killed
+    }
+}
+
 /// 构造安全浏览器全部防泄露与防风控命令行参数（返回 `Vec<OsString>` 供 `Command::args` 逐项安全传入）
 pub fn build_hardened_browser_args(profile_dir: &Path, forwarder_port: u16) -> Vec<OsString> {
     let mut user_data_arg = OsString::from("--user-data-dir=");
@@ -960,7 +1215,15 @@ impl BrowserLauncher {
             return Err(HumanizedError::profile_in_use(&proxy_name));
         }
 
-        // 2. 探测浏览器路径
+        // 启动前自动写入防泄露隐私策略（永久禁定位 + WebRTC 仅走代理通道 + 禁默认浏览器提示）
+        if let Err(pref_err) = ensure_brave_privacy_preferences(&profile_dir) {
+            self.logger.warn(
+                LogKind::Launch,
+                format!("写入 Brave 隐私防泄露策略失败（将继续注入命令行参数防护）: {}", pref_err),
+            );
+        }
+
+        // 2. 探测 Brave 浏览器路径
         let detected = detect_browser(custom_browser_path, Some(&self.logger))?;
         self.emit_state(BrowserLifecycleState::Launching);
 

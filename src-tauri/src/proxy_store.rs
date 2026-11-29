@@ -17,9 +17,9 @@ use thiserror::Error;
 use uuid::Uuid;
 
 use crate::constants::{
-    APP_DATA_DIR_NAME, CONFIG_BACKUP_FILE_NAME, CONFIG_FILE_NAME, CONFIG_SCHEMA_VERSION,
-    CONFIG_TEMP_FILE_NAME, PROFILES_DIR_NAME, WATCHDOG_ALLOWED_INTERVALS,
-    WATCHDOG_DEFAULT_INTERVAL_SECS,
+    APP_DATA_DIR_NAME, CONFIG_BACKUP_FILE_NAME, CONFIG_DIR_NAME, CONFIG_FILE_NAME,
+    CONFIG_SCHEMA_VERSION, CONFIG_TEMP_FILE_NAME, PROFILES_DIR_NAME, SANDBOX_DIR_NAME,
+    WATCHDOG_ALLOWED_INTERVALS, WATCHDOG_DEFAULT_INTERVAL_SECS,
 };
 use crate::crypto::{dpapi_decrypt, dpapi_encrypt, CryptoError};
 use crate::license::{
@@ -120,7 +120,7 @@ impl AppSettings {
                 let pb = PathBuf::from(trimmed);
                 if crate::browser_launcher::resolve_browser_executable_path(&pb).is_none() {
                     return Err(StoreError::Validation(
-                        "手动指定的浏览器路径不存在或无效（macOS 可直接填写 .app 路径，Windows 请填写 .exe 路径）"
+                        "手动指定的 Brave 浏览器路径不存在或无效（macOS 可直接填写 Brave Browser.app 路径，Windows 请填写 brave.exe 路径）"
                             .to_string(),
                     ));
                 }
@@ -146,7 +146,7 @@ pub struct StoredProxy {
     pub password_encrypted: String,
 }
 
-/// `config.json` 顶层磁盘 Schema（严格对应需求文档 8.1）
+/// `config.json` 顶层磁盘 Schema（严格对应永久配置区 `config/`）
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppConfigFile {
@@ -163,9 +163,12 @@ pub struct AppConfigFile {
     /// 当前选中的独立浏览器环境 ID
     #[serde(default = "default_active_browser_env_id")]
     pub active_browser_env_id: String,
-    /// 经 Windows DPAPI 加密存储的本机授权凭证（跨机器拷贝失效）
+    /// 经 Windows DPAPI / 本机硬件加密存储的本机授权凭证（跨机器拷贝失效）
     #[serde(default)]
     pub license_encrypted: Option<String>,
+    /// 是否已完成首次强制净化（新装空白用户默认 false，老版本升级用户自动无感置为 true）
+    #[serde(default)]
+    pub has_initial_purified: bool,
 }
 
 fn default_schema_version() -> u32 {
@@ -182,6 +185,7 @@ impl Default for AppConfigFile {
             browser_envs: default_browser_envs(),
             active_browser_env_id: default_active_browser_env_id(),
             license_encrypted: None,
+            has_initial_purified: false,
         }
     }
 }
@@ -557,13 +561,132 @@ struct StoreState {
 }
 
 impl ProxyStore {
-    /// 加载或初始化配置仓库（损坏时自动回退 `.bak` 并同步刷新 Logger 脱敏词表）
-    pub fn load_or_init(app_data_dir: PathBuf, logger: Arc<Logger>) -> Result<Self, StoreError> {
-        fs::create_dir_all(&app_data_dir)?;
-        fs::create_dir_all(app_data_dir.join(PROFILES_DIR_NAME))?;
+    /// 递归复制目录（跨卷迁移兜底）
+    fn copy_dir_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
+        fs::create_dir_all(dst)?;
+        for entry in fs::read_dir(src)? {
+            let entry = entry?;
+            let src_path = entry.path();
+            let dst_path = dst.join(entry.file_name());
+            if src_path.is_dir() {
+                Self::copy_dir_recursive(&src_path, &dst_path)?;
+            } else {
+                fs::copy(&src_path, &dst_path)?;
+            }
+        }
+        Ok(())
+    }
 
-        let config_path = app_data_dir.join(CONFIG_FILE_NAME);
-        let backup_path = app_data_dir.join(CONFIG_BACKUP_FILE_NAME);
+    /// 平滑将 v2.0.0 旧版根目录 `config.json` 与 `profiles/` 无感迁移至 `config/` 与 `sandbox/` 物理分层目录
+    fn migrate_legacy_layout_if_needed(
+        app_data_dir: &Path,
+        config_dir: &Path,
+        sandbox_dir: &Path,
+        logger: &Logger,
+    ) {
+        let legacy_cfg = app_data_dir.join(CONFIG_FILE_NAME);
+        let legacy_bak = app_data_dir.join(CONFIG_BACKUP_FILE_NAME);
+        let new_cfg = config_dir.join(CONFIG_FILE_NAME);
+        let new_bak = config_dir.join(CONFIG_BACKUP_FILE_NAME);
+
+        if !new_cfg.exists() && legacy_cfg.is_file() {
+            if let Err(err) = fs::copy(&legacy_cfg, &new_cfg) {
+                logger.warn(
+                    LogKind::App,
+                    format!("迁移旧版 config.json 至 config/ 失败: {}", err),
+                );
+            } else {
+                logger.info(
+                    LogKind::App,
+                    "已平滑迁移旧版 config.json 至永久配置区 config/",
+                );
+            }
+        }
+
+        if !new_bak.exists() && legacy_bak.is_file() {
+            let _ = fs::copy(&legacy_bak, &new_bak);
+        }
+
+        let legacy_profiles = app_data_dir.join(PROFILES_DIR_NAME);
+        if legacy_profiles.is_dir() {
+            if let Ok(entries) = fs::read_dir(&legacy_profiles) {
+                let mut moved_count = 0usize;
+                for entry in entries.flatten() {
+                    let src_path = entry.path();
+                    let dst_path = sandbox_dir.join(entry.file_name());
+                    if dst_path.exists() {
+                        continue;
+                    }
+                    if fs::rename(&src_path, &dst_path).is_ok() {
+                        moved_count += 1;
+                    } else if src_path.is_dir() && Self::copy_dir_recursive(&src_path, &dst_path).is_ok() {
+                        let _ = fs::remove_dir_all(&src_path);
+                        moved_count += 1;
+                    }
+                }
+                if moved_count > 0 {
+                    logger.info(
+                        LogKind::App,
+                        format!(
+                            "已平滑迁移 {} 个历史隔离沙盒目录至一次性沙盒区 sandbox/",
+                            moved_count
+                        ),
+                    );
+                }
+            }
+            // 若旧 profiles 目录已清空则顺手移除
+            if fs::read_dir(&legacy_profiles)
+                .map(|mut it| it.next().is_none())
+                .unwrap_or(false)
+            {
+                let _ = fs::remove_dir(&legacy_profiles);
+            }
+        }
+    }
+
+    /// 检查给定加密授权记录是否仍有效
+    fn has_valid_license_payload(license_encrypted: Option<&str>) -> bool {
+        let Some(enc) = license_encrypted else {
+            return false;
+        };
+        if enc.trim().is_empty() {
+            return false;
+        }
+        let Ok(json) = dpapi_decrypt(enc) else {
+            return false;
+        };
+        let Ok(stored) = serde_json::from_str::<StoredLicensePayload>(&json) else {
+            return false;
+        };
+        verify_signed_ticket(
+            &stored.code,
+            &stored.machine_code,
+            &stored.expires_at,
+            stored.issued_unix,
+            &stored.signature_hex,
+        )
+        .is_ok()
+    }
+
+    /// 检查沙盒区是否已存在至少一个隔离浏览器目录
+    fn has_any_sandbox_profile(sandbox_dir: &Path) -> bool {
+        fs::read_dir(sandbox_dir)
+            .map(|entries| entries.flatten().any(|e| e.path().is_dir()))
+            .unwrap_or(false)
+    }
+
+    /// 加载或初始化配置仓库（物理分层 `config/` + `sandbox/`，支持老用户无感迁移与 `.bak` 自动回退）
+    pub fn load_or_init(app_data_dir: PathBuf, logger: Arc<Logger>) -> Result<Self, StoreError> {
+        let config_dir = app_data_dir.join(CONFIG_DIR_NAME);
+        let sandbox_dir = app_data_dir.join(SANDBOX_DIR_NAME);
+        fs::create_dir_all(&app_data_dir)?;
+        fs::create_dir_all(&config_dir)?;
+        fs::create_dir_all(&sandbox_dir)?;
+
+        Self::migrate_legacy_layout_if_needed(&app_data_dir, &config_dir, &sandbox_dir, &logger);
+
+        let config_path = config_dir.join(CONFIG_FILE_NAME);
+        let backup_path = config_dir.join(CONFIG_BACKUP_FILE_NAME);
 
         let mut recovered_from_backup = false;
         let mut config = if config_path.exists() {
@@ -625,6 +748,20 @@ impl ProxyStore {
 
         Self::normalize_loaded_config(&mut config);
 
+        // 老用户无感迁移：已有有效激活记录且已存在隔离浏览器数据目录 → 静默放行，不拦截首次净化引导
+        let mut migrated_initial_purified = false;
+        if !config.has_initial_purified
+            && Self::has_valid_license_payload(config.license_encrypted.as_deref())
+            && Self::has_any_sandbox_profile(&sandbox_dir)
+        {
+            config.has_initial_purified = true;
+            migrated_initial_purified = true;
+            logger.info(
+                LogKind::App,
+                "检测到已有授权与历史隔离沙盒，已自动完成老用户无感迁移（has_initial_purified=true）",
+            );
+        }
+
         let store = Self {
             app_data_dir,
             logger,
@@ -634,8 +771,8 @@ impl ProxyStore {
             }),
         };
 
-        // 若从备份恢复，立即原子回写修复主配置文件
-        if recovered_from_backup {
+        // 若从备份恢复或完成老用户迁移，立即原子回写主配置文件
+        if recovered_from_backup || migrated_initial_purified {
             let cfg_clone = store.read_state(|s| s.config.clone());
             let _ = store.persist_atomic(&cfg_clone);
         }
@@ -708,12 +845,13 @@ impl ProxyStore {
         self.logger.replace_credentials(creds);
     }
 
-    /// 原子持久化：「写临时文件 + sync_all → 有效旧文件备份为 `.bak` → 原子重命名替换」
+    /// 原子持久化（永久配置区 `config/`）：「写临时文件 + sync_all → 有效旧文件备份为 `.bak` → 原子重命名替换」
     fn persist_atomic(&self, cfg: &AppConfigFile) -> Result<(), StoreError> {
-        fs::create_dir_all(&self.app_data_dir)?;
-        let config_path = self.app_data_dir.join(CONFIG_FILE_NAME);
-        let backup_path = self.app_data_dir.join(CONFIG_BACKUP_FILE_NAME);
-        let temp_path = self.app_data_dir.join(CONFIG_TEMP_FILE_NAME);
+        let cfg_dir = self.config_dir();
+        fs::create_dir_all(&cfg_dir)?;
+        let config_path = cfg_dir.join(CONFIG_FILE_NAME);
+        let backup_path = cfg_dir.join(CONFIG_BACKUP_FILE_NAME);
+        let temp_path = cfg_dir.join(CONFIG_TEMP_FILE_NAME);
 
         let serialized = serde_json::to_string_pretty(cfg)?;
         {
@@ -757,8 +895,43 @@ impl ProxyStore {
         &self.app_data_dir
     }
 
+    /// 永久配置区根目录（`config/`，存放识别码授权、代理节点、设置与首次净化标记）
+    pub fn config_dir(&self) -> PathBuf {
+        self.app_data_dir.join(CONFIG_DIR_NAME)
+    }
+
+    /// 一次性隔离沙盒区根目录（`sandbox/`，存放各节点独立隔离浏览器数据）
+    pub fn sandbox_dir(&self) -> PathBuf {
+        self.app_data_dir.join(SANDBOX_DIR_NAME)
+    }
+
+    /// 兼容旧调用方的沙盒区访问器（统一指向 `sandbox/`）
     pub fn profiles_dir(&self) -> PathBuf {
-        self.app_data_dir.join(PROFILES_DIR_NAME)
+        self.sandbox_dir()
+    }
+
+    pub fn has_initial_purified(&self) -> bool {
+        self.read_state(|s| s.config.has_initial_purified)
+    }
+
+    pub fn mark_initial_purified(&self) -> Result<(), StoreError> {
+        let (changed, snapshot) = self.write_state(|s| {
+            let was = s.config.has_initial_purified;
+            s.config.has_initial_purified = true;
+            (!was, s.config.clone())
+        });
+        if changed {
+            self.persist_atomic(&snapshot)?;
+        }
+        Ok(())
+    }
+
+    pub fn active_proxy_id(&self) -> Option<String> {
+        self.read_state(|s| s.config.active_proxy_id.clone())
+    }
+
+    pub fn active_browser_env_id(&self) -> String {
+        self.read_state(|s| s.config.active_browser_env_id.clone())
     }
 
     /// 获取某套代理默认环境的浏览器隔离目录 `%APPDATA%\ClaudeSafeLite\profiles\<proxyId>`

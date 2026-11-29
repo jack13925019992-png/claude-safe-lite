@@ -17,8 +17,11 @@ pub const CONFIG_TEMP_FILE_NAME: &str = "config.json.tmp";
 /// 当前配置文件 Schema 版本号
 pub const CONFIG_SCHEMA_VERSION: u32 = 2;
 
-/// 日志目录与单文件轮转配置
+/// 物理分层目录与日志配置
+pub const CONFIG_DIR_NAME: &str = "config";
+pub const SANDBOX_DIR_NAME: &str = "sandbox";
 pub const LOGS_DIR_NAME: &str = "logs";
+/// v2.0.0 旧版隔离目录名（仅用于老用户无感迁移检测）
 pub const PROFILES_DIR_NAME: &str = "profiles";
 pub const LOG_MAX_BYTES: u64 = 5 * 1024 * 1024; // 5 MB
 pub const LOG_MAX_ROTATED_FILES: usize = 3; // 保留 .1, .2, .3
@@ -78,9 +81,20 @@ pub const IP_RISK_FALLBACK_TEMPLATE: &str =
 /// 风险分告警阈值（0~100 分，越低越纯净；高于此阈值亮黄灯提示风控风险）
 pub const IP_RISK_WARN_THRESHOLD: u32 = 45;
 
-/// [04 Claude 可访问性] 检测目标地址与官方下载引导地址
+/// [04 Claude 可访问性] 检测目标地址与 Brave 官方多架构直链引导地址
 pub const CLAUDE_WEB_URL: &str = "https://claude.ai";
 pub const BRAVE_DOWNLOAD_URL: &str = "https://brave.com/download/";
+pub const BRAVE_DOWNLOAD_WIN_X64: &str = "https://laptop-updates.brave.com/latest/winx64";
+pub const BRAVE_DOWNLOAD_WIN_ARM64: &str = "https://laptop-updates.brave.com/latest/winarm64";
+pub const BRAVE_DOWNLOAD_MAC_ARM64: &str = "https://laptop-updates.brave.com/latest/osxarm64";
+pub const BRAVE_DOWNLOAD_MAC_X64: &str = "https://laptop-updates.brave.com/latest/osxx64";
+
+/// 「一键修复断网」国内基础网络直连连通性回测端点（免代理直连）
+pub const DOMESTIC_CONNECTIVITY_ENDPOINTS: &[&str] = &[
+    "https://connect.rom.miui.com/generate_204",
+    "https://www.baidu.com",
+    "https://www.qq.com",
+];
 
 /// [05 DNS 泄露检测] 免 Key 权威递归 DNS 出口探测后缀
 /// 请求 `https://<32位随机字符>.edns.ip-api.com/json` 将返回实际发起递归解析的 DNS 服务器 IP 与国家

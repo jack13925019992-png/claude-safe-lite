@@ -8,6 +8,7 @@ interface ErrorBannerProps {
   onDismiss?: () => void;
   actionLabel?: string;
   onAction?: () => void;
+  onOpenBraveGuide?: () => void;
 }
 
 export function ErrorBanner({
@@ -16,10 +17,12 @@ export function ErrorBanner({
   onDismiss,
   actionLabel,
   onAction,
+  onOpenBraveGuide,
 }: ErrorBannerProps) {
   const [expanded, setExpanded] = useState(false);
 
-  const isBrowserMissing = error.code === "BROWSER_NOT_FOUND";
+  const isBrowserMissing =
+    error.code === "BRAVE_NOT_FOUND" || error.code === "BROWSER_NOT_FOUND";
 
   return (
     <div className={`human-error-box ${variant}`}>
@@ -36,10 +39,14 @@ export function ErrorBanner({
               type="button"
               className="btn btn-sm btn-primary"
               onClick={() => {
-                void api.openExternal("https://brave.com/download/");
+                if (onOpenBraveGuide) {
+                  onOpenBraveGuide();
+                } else {
+                  void api.openExternal("https://brave.com/download/");
+                }
               }}
             >
-              下载 Brave 浏览器
+              安装 / 引导 Brave
             </button>
           )}
           {actionLabel && onAction && (

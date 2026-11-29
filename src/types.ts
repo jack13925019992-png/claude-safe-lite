@@ -139,11 +139,28 @@ export interface ActivateLicenseInput {
   proxyInput?: SaveProxyInput | null;
 }
 
+export interface BraveDownloadInfo {
+  osLabel: string;
+  archLabel: string;
+  platformLabel: string;
+  downloadUrl: string;
+  fallbackUrl: string;
+}
+
+export interface BraveDetectionStatus {
+  installed: boolean;
+  kind: "custom" | "brave" | null;
+  path: string | null;
+  downloadInfo: BraveDownloadInfo;
+}
+
 export interface AppFullStateResponse {
   license: LicenseStatusView;
   proxies: ProxyView[];
   activeProxyId: string | null;
   settings: AppSettings;
+  hasInitialPurified: boolean;
+  braveStatus: BraveDetectionStatus;
   browserEnvs: BrowserProfileEnv[];
   activeBrowserEnvId: string;
   browserState: BrowserLifecycleState;
@@ -156,7 +173,7 @@ export interface AppFullStateResponse {
 }
 
 export interface DetectedBrowser {
-  kind: "custom" | "brave" | "chrome";
+  kind: "custom" | "brave";
   path: string;
 }
 
@@ -172,10 +189,42 @@ export type LaunchBrowserResponse =
       report: CheckReport;
     }
   | {
+      outcome: "braveMissing";
+      downloadInfo: BraveDownloadInfo;
+    }
+  | {
       outcome: "blocked";
       reason: HumanizedError;
       report: CheckReport | null;
     };
+
+export interface PurifyEnvOptions {
+  cleanCurrentNodeAndDesktop: boolean;
+  cleanAllNodesSandbox: boolean;
+  resetClaudeCliAuth: boolean;
+}
+
+export interface PurifySummary {
+  headline: string;
+  message: string;
+  cleanedItems: string[];
+  warnings: string[];
+  hasInitialPurified: boolean;
+}
+
+export interface NetworkRepairResult {
+  proxyResetOk: boolean;
+  dnsFlushed: boolean;
+  connectivityOk: boolean;
+  probeTarget: string | null;
+  probeLatencyMs: number | null;
+  watchdogPaused: boolean;
+  cancelledByUser: boolean;
+  headline: string;
+  message: string;
+  troubleshootSteps: string[];
+  technicalDetail: string;
+}
 
 export interface ResetEnvOptions {
   cleanBrowserProfiles: boolean;

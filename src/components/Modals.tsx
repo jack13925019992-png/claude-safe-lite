@@ -2,15 +2,31 @@ import { useEffect, useMemo, useState } from "react";
 import { api, normalizeError } from "../api";
 import type {
   AppSettings,
+  BraveDetectionStatus,
+  BraveDownloadInfo,
   CheckItemResult,
   HumanizedError,
   LogKind,
+  NetworkRepairResult,
   ProxyView,
-  ResetEnvOptions,
+  PurifyEnvOptions,
+  PurifySummary,
   SaveProxyInput,
   WatchdogAlertPayload,
 } from "../types";
 import { ErrorBanner } from "./ErrorBanner";
+import {
+  AlertTriangleIcon,
+  BookShieldIcon,
+  CheckIcon,
+  DownloadIcon,
+  FolderOpenIcon,
+  GlobeShieldIcon,
+  RefreshIcon,
+  SparklesIcon,
+  WifiWrenchIcon,
+  XIcon,
+} from "./Icons";
 
 const IS_MAC =
   typeof navigator !== "undefined" &&
@@ -769,44 +785,45 @@ export function LogViewerModal({ onClose }: { onClose: () => void }) {
 }
 
 // ============================================================================
-// 3. 重置环境弹窗（需求文档 5.5：默认勾选前两项，默认不勾选清除代理配置）
+// 3. 一键净化环境弹窗（分级安全清理 + 自动重建与防泄露隐私锁死）
 // ============================================================================
 
-export function ResetEnvModal({
+export function PurifyEnvModal({
+  isFirstTimeGuide,
   browserRunning,
+  activeProxyName,
   onClose,
-  onResetDone,
+  onPurified,
 }: {
+  isFirstTimeGuide: boolean;
   browserRunning: boolean;
+  activeProxyName: string | null;
   onClose: () => void;
-  onResetDone: (msg: string) => Promise<void>;
+  onPurified: (summary: PurifySummary) => Promise<void>;
 }) {
-  const [options, setOptions] = useState<ResetEnvOptions>({
-    cleanBrowserProfiles: true,
-    cleanLogs: true,
-    clearProxies: false,
-    restoreDefaultSettings: false,
+  const [options, setOptions] = useState<PurifyEnvOptions>({
+    cleanCurrentNodeAndDesktop: true,
+    cleanAllNodesSandbox: false,
+    resetClaudeCliAuth: false,
   });
-  const [confirmStep, setConfirmStep] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<HumanizedError | null>(null);
+  const [result, setResult] = useState<PurifySummary | null>(null);
 
   const anySelected =
-    options.cleanBrowserProfiles ||
-    options.cleanLogs ||
-    options.clearProxies ||
-    options.restoreDefaultSettings;
+    options.cleanCurrentNodeAndDesktop ||
+    options.cleanAllNodesSandbox ||
+    options.resetClaudeCliAuth;
 
   const handleExecute = async () => {
     setBusy(true);
     setError(null);
     try {
-      const res = await api.resetEnv(options);
-      await onResetDone(res.message);
-      onClose();
+      const res = await api.purifyEnvironment(options);
+      await onPurified(res);
+      setResult(res);
     } catch (err) {
       setError(normalizeError(err));
-      setConfirmStep(false);
     } finally {
       setBusy(false);
     }
@@ -816,82 +833,97 @@ export function ResetEnvModal({
     <div className="modal-backdrop">
       <div className="modal-card">
         <div className="modal-header">
-          <h3>重置运行环境</h3>
-          <button type="button" className="btn-icon-close" onClick={onClose}>
-            ×
+          <h3 className="modal-title-with-icon">
+            <SparklesIcon size={16} className="text-amber" />
+            <span>
+              一键净化环境{isFirstTimeGuide ? "（首次安装必做）" : ""}
+            </span>
+          </h3>
+          <button
+            type="button"
+            className="btn-icon-close"
+            onClick={onClose}
+            aria-label="关闭"
+          >
+            <XIcon size={16} />
           </button>
         </div>
 
         <div className="modal-body">
-          {browserRunning && (
-            <ErrorBanner
-              error={{
-                code: "BROWSER_ACTIVE",
-                userMessage:
-                  "安全浏览器正在运行中 → 请先关闭安全浏览器后再执行环境重置",
-                technicalDetail: "",
-              }}
-            />
-          )}
           {error && (
             <ErrorBanner error={error} onDismiss={() => setError(null)} />
           )}
 
-          {!confirmStep ? (
+          {result ? (
+            <div className="result-state-box">
+              <div className="test-pass-banner">
+                <strong>{result.headline}</strong>
+                <div style={{ marginTop: 6, lineHeight: 1.55 }}>
+                  若用于注册或切换新账号，请确保同时更换干净的独立 IP。
+                </div>
+              </div>
+
+              {result.cleanedItems.length > 0 && (
+                <div className="result-detail-card">
+                  <div className="result-detail-title">本次净化执行明细</div>
+                  <ul className="result-list">
+                    {result.cleanedItems.map((item, idx) => (
+                      <li key={idx}>
+                        <CheckIcon size={13} className="text-green" />
+                        <span>{item}</span>
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              )}
+
+              {result.warnings.length > 0 && (
+                <div className="warning-item">
+                  <strong>部分残余目录跳过提示</strong>
+                  {result.warnings.map((w, i) => (
+                    <p key={i}>{w}</p>
+                  ))}
+                </div>
+              )}
+
+              <div className="modal-footer">
+                <button
+                  type="button"
+                  className="btn btn-primary"
+                  onClick={onClose}
+                >
+                  我知道了
+                </button>
+              </div>
+            </div>
+          ) : (
             <>
+              <div className="info-note-card">
+                {browserRunning
+                  ? "检测到安全浏览器正在运行：点击净化后将自动安全关闭本软件隔离进程，再清理残余数据。"
+                  : "物理分层保护：本操作绝不删除永久配置区（激活码、代理节点），也绝不触碰 Chrome / Edge / Safari / 系统自带 Brave 数据。"}
+              </div>
+
               <div className="checklist-group">
-                <label className="checkbox-card">
+                <label className="checkbox-card checkbox-card-default">
                   <input
                     type="checkbox"
-                    checked={options.cleanBrowserProfiles}
+                    checked={options.cleanCurrentNodeAndDesktop}
                     onChange={(e) =>
                       setOptions((o) => ({
                         ...o,
-                        cleanBrowserProfiles: e.target.checked,
-                      }))
-                    }
-                  />
-                  <div>
-                    <div className="checkbox-title">清理全部浏览器配置目录</div>
-                    <div className="checkbox-desc">
-                      提示：将清除隔离缓存并退出所有代理下的 Claude 网页登录态
-                    </div>
-                  </div>
-                </label>
-
-                <label className="checkbox-card">
-                  <input
-                    type="checkbox"
-                    checked={options.cleanLogs}
-                    onChange={(e) =>
-                      setOptions((o) => ({ ...o, cleanLogs: e.target.checked }))
-                    }
-                  />
-                  <div>
-                    <div className="checkbox-title">清理全部日志</div>
-                    <div className="checkbox-desc">
-                      清空检测日志、启动日志与应用日志及历史轮转分片
-                    </div>
-                  </div>
-                </label>
-
-                <label className="checkbox-card">
-                  <input
-                    type="checkbox"
-                    checked={options.clearProxies}
-                    onChange={(e) =>
-                      setOptions((o) => ({
-                        ...o,
-                        clearProxies: e.target.checked,
+                        cleanCurrentNodeAndDesktop: e.target.checked,
                       }))
                     }
                   />
                   <div>
                     <div className="checkbox-title">
-                      清除全部代理配置（谨慎勾选）
+                      默认清理：当前节点隔离沙盒 + 官方 Claude 桌面端残余
                     </div>
                     <div className="checkbox-desc">
-                      永久移除已保存的所有 SOCKS5 代理节点信息
+                      {activeProxyName
+                        ? `清空「${activeProxyName}」独立沙盒并清理官方 Claude 桌面端残余缓存，随后自动重建沙盒并锁定 Brave 禁定位与 WebRTC 防泄露策略。`
+                        : "清理官方 Claude 桌面端残余缓存并重建全新隔离沙盒区。"}
                     </div>
                   </div>
                 </label>
@@ -899,60 +931,69 @@ export function ResetEnvModal({
                 <label className="checkbox-card">
                   <input
                     type="checkbox"
-                    checked={options.restoreDefaultSettings}
+                    checked={options.cleanAllNodesSandbox}
                     onChange={(e) =>
                       setOptions((o) => ({
                         ...o,
-                        restoreDefaultSettings: e.target.checked,
+                        cleanAllNodesSandbox: e.target.checked,
                       }))
                     }
                   />
                   <div>
-                    <div className="checkbox-title">恢复默认设置</div>
+                    <div className="checkbox-title">
+                      同时清理全部代理节点的沙盒数据（可选）
+                    </div>
                     <div className="checkbox-desc">
-                      恢复手动浏览器路径为空、开启安全模式、巡检间隔 45 秒
+                      将清空所有代理节点与多账号独立环境下的浏览器登录态（默认不勾选，保护多号物理隔离用户）。
+                    </div>
+                  </div>
+                </label>
+
+                <label className="checkbox-card">
+                  <input
+                    type="checkbox"
+                    checked={options.resetClaudeCliAuth}
+                    onChange={(e) =>
+                      setOptions((o) => ({
+                        ...o,
+                        resetClaudeCliAuth: e.target.checked,
+                      }))
+                    }
+                  />
+                  <div>
+                    <div className="checkbox-title">
+                      重置 Claude CLI 登录认证缓存（可选）
+                    </div>
+                    <div className="checkbox-desc">
+                      仅清理 <code>~/.claude</code> 中的登录态/会话凭证缓存，
+                      <strong>
+                        严禁删除您自定义的指令规则或 <code>CLAUDE.md</code>
+                      </strong>
+                      。
                     </div>
                   </div>
                 </label>
               </div>
 
               <div className="modal-footer">
-                <button type="button" className="btn btn-ghost" onClick={onClose}>
+                <button
+                  type="button"
+                  className="btn btn-ghost"
+                  disabled={busy}
+                  onClick={onClose}
+                >
                   取消
                 </button>
                 <button
                   type="button"
-                  className="btn btn-danger-solid"
-                  disabled={!anySelected || browserRunning}
-                  onClick={() => setConfirmStep(true)}
+                  className="btn btn-amber-solid"
+                  disabled={!anySelected || busy}
+                  onClick={() => void handleExecute()}
                 >
-                  下一步确认
+                  {busy ? "正在精准清理并重建..." : "立即净化环境"}
                 </button>
               </div>
             </>
-          ) : (
-            <div className="confirm-panel">
-              <p className="confirm-warning-text">
-                确定要立即执行所选的环境重置操作吗？此操作不可撤销。
-              </p>
-              <div className="modal-footer">
-                <button
-                  type="button"
-                  className="btn btn-ghost"
-                  onClick={() => setConfirmStep(false)}
-                >
-                  返回修改
-                </button>
-                <button
-                  type="button"
-                  className="btn btn-danger-solid"
-                  disabled={busy || browserRunning}
-                  onClick={() => void handleExecute()}
-                >
-                  {busy ? "正在清理重置..." : "确认立即重置"}
-                </button>
-              </div>
-            </div>
           )}
         </div>
       </div>
@@ -961,7 +1002,7 @@ export function ResetEnvModal({
 }
 
 // ============================================================================
-// 4. 应用设置弹窗（安全模式周期 30/45/60s + 自定义浏览器路径）
+// 4. 应用设置弹窗（安全模式周期 30/45/60s + 自定义 Brave 路径）
 // ============================================================================
 
 export function SettingsModal({
@@ -980,7 +1021,25 @@ export function SettingsModal({
     settings.customBrowserPath ?? "",
   );
   const [saving, setSaving] = useState(false);
+  const [picking, setPicking] = useState(false);
   const [error, setError] = useState<HumanizedError | null>(null);
+
+  const handlePickBrave = async () => {
+    setPicking(true);
+    setError(null);
+    try {
+      const status = await api.pickBravePath();
+      if (status?.path) {
+        const updated = await api.getAppState();
+        setBrowserPath(updated.settings.customBrowserPath ?? status.path);
+        onSaved(updated.settings);
+      }
+    } catch (err) {
+      setError(normalizeError(err));
+    } finally {
+      setPicking(false);
+    }
+  };
 
   const handleSave = async () => {
     setSaving(true);
@@ -1007,7 +1066,7 @@ export function SettingsModal({
         <div className="modal-header">
           <h3>安全与浏览器设置</h3>
           <button type="button" className="btn-icon-close" onClick={onClose}>
-            ×
+            <XIcon size={16} />
           </button>
         </div>
 
@@ -1063,22 +1122,33 @@ export function SettingsModal({
           <div className="form-field" style={{ marginTop: 16 }}>
             <label className="form-label">
               {IS_MAC
-                ? "手动指定浏览器路径（支持直接填写 .app 路径，留空自动探测 Brave → Chrome）"
-                : "手动指定浏览器可执行文件路径（留空则自动按 Brave → Chrome 探测）"}
+                ? "手动指定 Brave 浏览器路径（支持 Brave Browser.app，留空自动探测）"
+                : "手动指定 Brave 可执行文件路径（留空则自动探测系统 Brave）"}
             </label>
-            <input
-              type="text"
-              className="form-input"
-              placeholder={
-                IS_MAC
-                  ? "例如 /Applications/Brave Browser.app"
-                  : "例如 C:\\Program Files\\BraveSoftware\\Brave-Browser\\Application\\brave.exe"
-              }
-              value={browserPath}
-              onChange={(e) => setBrowserPath(e.target.value)}
-            />
+            <div className="input-group">
+              <input
+                type="text"
+                className="form-input"
+                placeholder={
+                  IS_MAC
+                    ? "例如 /Applications/Brave Browser.app"
+                    : "例如 C:\\Program Files\\BraveSoftware\\Brave-Browser\\Application\\brave.exe"
+                }
+                value={browserPath}
+                onChange={(e) => setBrowserPath(e.target.value)}
+              />
+              <button
+                type="button"
+                className="btn btn-secondary"
+                disabled={picking}
+                onClick={() => void handlePickBrave()}
+              >
+                <FolderOpenIcon size={14} />
+                <span>{picking ? "选择中..." : "浏览"}</span>
+              </button>
+            </div>
             <div className="muted-hint" style={{ marginTop: 6 }}>
-              本工具不启用 Edge / Safari，推荐使用隐私防指纹更佳的{" "}
+              为保障账号防封安全，本客户端强制仅使用 Brave 安全隔离浏览器（不再降级 Chrome/Edge/Safari）。{" "}
               <button
                 type="button"
                 className="btn-link"
@@ -1086,7 +1156,7 @@ export function SettingsModal({
                   void api.openExternal("https://brave.com/download/")
                 }
               >
-                Brave 官方浏览器 (点击下载)
+                打开 Brave 官方下载页
               </button>
             </div>
           </div>
@@ -1111,7 +1181,7 @@ export function SettingsModal({
 }
 
 // ============================================================================
-// 5. 启动风险确认弹窗（非关键项黄灯确认 / 强制启动二次强确认）
+// 5. 启动风险确认弹窗（非关键项黄灯确认 / 强制启动高危二次确认）
 // ============================================================================
 
 export function RiskConfirmModal({
@@ -1129,13 +1199,19 @@ export function RiskConfirmModal({
     <div className="modal-backdrop">
       <div className="modal-card">
         <div className="modal-header">
-          <h3>
-            {mode === "non_critical_warn"
-              ? "检测到非阻断项风险提示"
-              : "忽略安全检测 · 强制启动确认"}
+          <h3 className="modal-title-with-icon">
+            <AlertTriangleIcon
+              size={16}
+              className={mode === "force_bypass" ? "text-red" : "text-amber"}
+            />
+            <span>
+              {mode === "non_critical_warn"
+                ? "检测到非阻断项风险提示"
+                : "高危操作 · 强行启动确认"}
+            </span>
           </h3>
           <button type="button" className="btn-icon-close" onClick={onCancel}>
-            ×
+            <XIcon size={16} />
           </button>
         </div>
 
@@ -1158,8 +1234,9 @@ export function RiskConfirmModal({
             </>
           ) : (
             <p className="confirm-warning-text">
-              您即将跳过五项启动前预检直接拉起浏览器！若当前代理不可用或出口地区受限，可能导致访问失败或风控风险（本次强制启动操作将记录至{" "}
-              <code>launch.log</code>）。是否确认继续？
+              当前网络环境未通过安全检测，强行启动极易导致 Claude
+              账号被封。非受保护环境下操作后果自负，确认继续吗？（本次操作将记入{" "}
+              <code>launch.log</code>）
             </p>
           )}
 
@@ -1178,7 +1255,7 @@ export function RiskConfirmModal({
             >
               {mode === "non_critical_warn"
                 ? "知晓风险，继续启动"
-                : "确认强制启动"}
+                : "已知晓风险，确认继续"}
             </button>
           </div>
         </div>
@@ -1379,6 +1456,416 @@ export function CreateBrowserEnvModal({
               onClick={() => void handleSubmit()}
             >
               {saving ? "创建中..." : "创建并切换"}
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+// ============================================================================
+// 8. 一键修复断网弹窗（清晰告知 + 防巡检冲突 + 国内连通性回测报喜/排查）
+// ============================================================================
+
+export function NetworkRepairModal({
+  onClose,
+  onRepaired,
+}: {
+  onClose: () => void;
+  onRepaired: (res: NetworkRepairResult) => void;
+}) {
+  const [busy, setBusy] = useState(false);
+  const [result, setResult] = useState<NetworkRepairResult | null>(null);
+  const [showTech, setShowTech] = useState(false);
+  const [error, setError] = useState<HumanizedError | null>(null);
+
+  const handleRunRepair = async () => {
+    setBusy(true);
+    setError(null);
+    setResult(null);
+    try {
+      const res = await api.repairNetwork();
+      setResult(res);
+      onRepaired(res);
+    } catch (err) {
+      setError(normalizeError(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <div className="modal-backdrop">
+      <div className="modal-card">
+        <div className="modal-header">
+          <h3 className="modal-title-with-icon">
+            <WifiWrenchIcon size={16} className="text-sky" />
+            <span>一键修复断网</span>
+          </h3>
+          <button
+            type="button"
+            className="btn-icon-close"
+            disabled={busy}
+            onClick={onClose}
+          >
+            <XIcon size={16} />
+          </button>
+        </div>
+
+        <div className="modal-body">
+          {error && (
+            <ErrorBanner error={error} onDismiss={() => setError(null)} />
+          )}
+
+          {!result ? (
+            <>
+              <div className="info-note-card info-note-sky">
+                此操作将关闭电脑所有系统级代理开关（含其他代理工具）并刷新
+                DNS，帮您立刻恢复微信与国内网页正常上网。macOS
+                可能需要输入一次开机密码。
+              </div>
+              <div className="muted-hint" style={{ lineHeight: 1.55 }}>
+                修复过程中将安全暂停后台安全巡检，避免代理状态冲突；本软件的本地回环转发服务不受破坏，下次启动安全浏览器时会自动恢复保护。
+              </div>
+              <div className="modal-footer">
+                <button
+                  type="button"
+                  className="btn btn-ghost"
+                  disabled={busy}
+                  onClick={onClose}
+                >
+                  取消
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-sky-solid"
+                  disabled={busy}
+                  onClick={() => void handleRunRepair()}
+                >
+                  {busy ? "正在重置代理并测试国内网络..." : "确认修复断网"}
+                </button>
+              </div>
+            </>
+          ) : (
+            <>
+              {result.connectivityOk && !result.cancelledByUser ? (
+                <div className="test-pass-banner">
+                  <div style={{ fontWeight: 700, fontSize: 14 }}>
+                    {result.headline}
+                  </div>
+                  <div style={{ marginTop: 6, lineHeight: 1.55 }}>
+                    系统代理已重置，微信与国内网页现在可正常打开。（如需使用
+                    Claude，随时点击下方启动按钮即可）
+                  </div>
+                  {result.probeLatencyMs !== null && (
+                    <div
+                      className="muted-hint tabular-nums"
+                      style={{ marginTop: 6, color: "#a7f3d0" }}
+                    >
+                      国内直连回测已通过 · 响应耗时 {result.probeLatencyMs}ms
+                    </div>
+                  )}
+                </div>
+              ) : (
+                <div className="confirm-warning-text">
+                  <div style={{ fontWeight: 700, fontSize: 14 }}>
+                    {result.headline}
+                  </div>
+                  <div style={{ marginTop: 6 }}>{result.message}</div>
+                  {result.troubleshootSteps.length > 0 && (
+                    <ol className="troubleshoot-list">
+                      {result.troubleshootSteps.map((step, i) => (
+                        <li key={i}>{step}</li>
+                      ))}
+                    </ol>
+                  )}
+                </div>
+              )}
+
+              {result.technicalDetail && (
+                <div>
+                  <button
+                    type="button"
+                    className="btn-link"
+                    onClick={() => setShowTech((v) => !v)}
+                  >
+                    {showTech ? "收起排查详情" : "查看重置与回测详情"}
+                  </button>
+                  {showTech && (
+                    <pre className="human-error-tech">
+                      {result.technicalDetail}
+                    </pre>
+                  )}
+                </div>
+              )}
+
+              <div className="modal-footer">
+                {(!result.connectivityOk || result.cancelledByUser) && (
+                  <button
+                    type="button"
+                    className="btn btn-secondary"
+                    disabled={busy}
+                    onClick={() => void handleRunRepair()}
+                  >
+                    重试修复
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="btn btn-primary"
+                  onClick={onClose}
+                >
+                  {result.connectivityOk ? "完成" : "关闭"}
+                </button>
+              </div>
+            </>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+// ============================================================================
+// 9. Brave 缺失零报毒半自动引导弹窗
+// ============================================================================
+
+export function BraveGuideModal({
+  initialDownloadInfo,
+  onClose,
+  onBraveReady,
+}: {
+  initialDownloadInfo: BraveDownloadInfo;
+  onClose: () => void;
+  onBraveReady: (status: BraveDetectionStatus) => void;
+}) {
+  const [checking, setChecking] = useState(false);
+  const [picking, setPicking] = useState(false);
+  const [status, setStatus] = useState<BraveDetectionStatus | null>(null);
+  const [hint, setHint] = useState<string | null>(null);
+  const [error, setError] = useState<HumanizedError | null>(null);
+
+  const info = status?.downloadInfo ?? initialDownloadInfo;
+
+  const handleDownload = async () => {
+    setError(null);
+    try {
+      await api.openExternal(info.downloadUrl);
+      setHint(
+        "已调用系统默认浏览器开始下载 Brave 官方安装包，安装完成后点击「装好了，重新检测」即可放行。",
+      );
+    } catch (err) {
+      setError(normalizeError(err));
+    }
+  };
+
+  const handleRecheck = async () => {
+    setChecking(true);
+    setError(null);
+    setHint(null);
+    try {
+      const next = await api.checkBraveStatus();
+      setStatus(next);
+      if (next.installed) {
+        onBraveReady(next);
+      } else {
+        setHint(
+          "暂未扫描到已安装的 Brave 浏览器，请确认安装完成，或点击下方「已安装？手动选择路径」。",
+        );
+      }
+    } catch (err) {
+      setError(normalizeError(err));
+    } finally {
+      setChecking(false);
+    }
+  };
+
+  const handlePickPath = async () => {
+    setPicking(true);
+    setError(null);
+    setHint(null);
+    try {
+      const picked = await api.pickBravePath();
+      if (picked) {
+        setStatus(picked);
+        if (picked.installed) {
+          onBraveReady(picked);
+        }
+      }
+    } catch (err) {
+      setError(normalizeError(err));
+    } finally {
+      setPicking(false);
+    }
+  };
+
+  return (
+    <div className="modal-backdrop">
+      <div className="modal-card">
+        <div className="modal-header">
+          <h3 className="modal-title-with-icon">
+            <GlobeShieldIcon size={16} className="text-amber" />
+            <span>需要 Brave 安全隔离浏览器</span>
+          </h3>
+          <button type="button" className="btn-icon-close" onClick={onClose}>
+            <XIcon size={16} />
+          </button>
+        </div>
+
+        <div className="modal-body">
+          {error && (
+            <ErrorBanner error={error} onDismiss={() => setError(null)} />
+          )}
+
+          {status?.installed ? (
+            <div className="test-pass-banner">
+              <div style={{ fontWeight: 700, fontSize: 14 }}>
+                ✓ 已检测到 Brave 安全浏览器并亮绿灯放行！
+              </div>
+              <div
+                className="muted-hint"
+                style={{ marginTop: 6, color: "#a7f3d0", wordBreak: "break-all" }}
+              >
+                路径：{status.path}
+              </div>
+            </div>
+          ) : (
+            <>
+              <div className="info-note-card">
+                为保障 Claude 账号防封安全，本软件
+                <strong>强制使用 Brave 安全隔离浏览器</strong>
+                （内置防指纹隔离且永不触碰您日常浏览器的数据）。
+              </div>
+              <div className="platform-chip-row">
+                <span className="tag tag-blue">
+                  已自动匹配：{info.platformLabel} 官方直链
+                </span>
+                <span className="muted-hint">
+                  由系统浏览器直接下载官方原版，绝不后台静默安装
+                </span>
+              </div>
+            </>
+          )}
+
+          {hint && !status?.installed && (
+            <div className="validation-tip">{hint}</div>
+          )}
+
+          {status?.installed ? (
+            <div className="modal-footer">
+              <button
+                type="button"
+                className="btn btn-primary"
+                onClick={onClose}
+              >
+                立即返回启动
+              </button>
+            </div>
+          ) : (
+            <>
+              <div className="brave-actions-stack">
+                <button
+                  type="button"
+                  className="btn btn-hero btn-apple-accent"
+                  onClick={() => void handleDownload()}
+                >
+                  <DownloadIcon size={16} />
+                  <span>一键下载 Brave（{info.platformLabel}）</span>
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-secondary"
+                  style={{ height: 40 }}
+                  disabled={checking}
+                  onClick={() => void handleRecheck()}
+                >
+                  <RefreshIcon size={14} />
+                  <span>{checking ? "正在扫描本机..." : "装好了，重新检测"}</span>
+                </button>
+              </div>
+
+              <div className="brave-guide-links">
+                <button
+                  type="button"
+                  className="btn-link"
+                  disabled={picking}
+                  onClick={() => void handlePickPath()}
+                >
+                  {picking ? "正在打开文件选择框..." : "已安装？手动选择路径"}
+                </button>
+                <button
+                  type="button"
+                  className="btn-link"
+                  onClick={() => void api.openExternal(info.fallbackUrl)}
+                >
+                  打开 Brave 官网下载页
+                </button>
+              </div>
+            </>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+// ============================================================================
+// 10. 内嵌「防封须知」弹窗（三大核心铁律）
+// ============================================================================
+
+export function AntiBanGuideModal({ onClose }: { onClose: () => void }) {
+  const rules = [
+    {
+      num: "01",
+      title: "邮件验证铁律",
+      desc: "优先使用 6 位数字验证码；若收到登录验证链接，严禁直接在邮件客户端点击，必须右键复制链接并粘贴到本客户端打开的 Brave 窗口地址栏中访问。",
+    },
+    {
+      num: "02",
+      title: "环境隔离铁律",
+      desc: "请立即删除日常浏览器（Chrome / Edge / Safari）中的 Claude 书签，仅在本安全客户端内使用；脱离本软件受保护通道操作导致封号不在售后范围内。",
+    },
+    {
+      num: "03",
+      title: "换号清场铁律",
+      desc: "若原账号被封，在注册或切换新号前，务必先点击右上角「一键净化环境」彻底清除本地痕迹，并确保同步更换干净的独立代理 IP。",
+    },
+  ];
+
+  return (
+    <div className="modal-backdrop">
+      <div className="modal-card">
+        <div className="modal-header">
+          <h3 className="modal-title-with-icon">
+            <BookShieldIcon size={16} className="text-blue" />
+            <span>防封须知 · 核心使用铁律</span>
+          </h3>
+          <button type="button" className="btn-icon-close" onClick={onClose}>
+            <XIcon size={16} />
+          </button>
+        </div>
+
+        <div className="modal-body">
+          <div className="antiban-cards">
+            {rules.map((r) => (
+              <div key={r.num} className="antiban-card">
+                <div className="antiban-card-head">
+                  <span className="antiban-num tabular-nums">{r.num}</span>
+                  <strong>{r.title}</strong>
+                </div>
+                <p>{r.desc}</p>
+              </div>
+            ))}
+          </div>
+
+          <div className="modal-footer">
+            <button
+              type="button"
+              className="btn btn-primary"
+              onClick={onClose}
+            >
+              我已牢记
             </button>
           </div>
         </div>

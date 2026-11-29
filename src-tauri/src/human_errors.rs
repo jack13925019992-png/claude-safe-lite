@@ -96,13 +96,13 @@ impl HumanizedError {
 
     pub fn browser_not_found() -> Self {
         let detail = if cfg!(target_os = "macos") {
-            "Standard macOS /Applications & Spotlight did not match Brave Browser.app or Google Chrome.app"
+            "Standard macOS /Applications, ~/Applications & Spotlight did not match Brave Browser.app"
         } else {
-            "Registry App Paths & standard installation paths did not match brave.exe or chrome.exe"
+            "Registry App Paths & standard installation paths did not match brave.exe"
         };
         Self::new(
-            "BROWSER_NOT_FOUND",
-            "未检测到 Brave 或 Chrome → 请点击下载安装 Brave，或在设置中手动指定浏览器路径",
+            "BRAVE_NOT_FOUND",
+            "未检测到 Brave 安全隔离浏览器 → 为保障防封安全，请先安装 Brave 浏览器或手动指定其路径",
             detail,
             None,
         )

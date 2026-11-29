@@ -13,11 +13,43 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
-use crate::browser_launcher::BrowserLauncher;
+use crate::browser_launcher::{
+    ensure_brave_privacy_preferences, is_profile_dir_locked, kill_sandbox_brave_processes,
+    BrowserLauncher,
+};
 use crate::forwarder::{ForwarderManager, LeaseOwner};
 use crate::human_errors::HumanizedError;
 use crate::logger::{LogKind, Logger};
 use crate::proxy_store::{ProxyStore, ResolvedUpstreamProxy};
+
+/// 「一键净化环境」分级清理选项（v2.1）
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PurifyEnvOptions {
+    /// 默认勾选：彻底清空当前选中代理节点的独立沙盒 + 清理官方 Claude 桌面端残余目录
+    #[serde(default = "default_true")]
+    pub clean_current_node_and_desktop: bool,
+    /// 可选勾选项 1（默认不勾选）：同时清理全部代理节点的沙盒数据
+    #[serde(default)]
+    pub clean_all_nodes_sandbox: bool,
+    /// 可选勾选项 2（默认不勾选）：重置 Claude CLI 登录认证缓存（严禁删除 CLAUDE.md 与自定义规则）
+    #[serde(default)]
+    pub reset_claude_cli_auth: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PurifySummary {
+    pub headline: String,
+    pub message: String,
+    pub cleaned_items: Vec<String>,
+    pub warnings: Vec<String>,
+    pub has_initial_purified: bool,
+}
 
 /// 「重置环境」多选参数（严格对应需求文档 5.5）
 #[derive(Debug, Clone, Deserialize)]
@@ -648,7 +680,507 @@ pub async fn launch_claude_desktop_app(
     ))
 }
 
-/// 执行「重置环境」（需求文档 5.5：运行中拦截 + 按勾选项安全清理）
+/// 精准终止官方 Claude 桌面端进程（绝不误杀用户其他正常软件或本客户端自身）
+pub fn kill_official_claude_desktop_processes(logger: &Logger) -> usize {
+    #[cfg(windows)]
+    {
+        use std::mem::{size_of, zeroed};
+        use std::os::windows::ffi::OsStringExt;
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+        use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+            CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
+            TH32CS_SNAPPROCESS,
+        };
+        use windows_sys::Win32::System::Threading::{
+            OpenProcess, TerminateProcess, PROCESS_TERMINATE,
+        };
+
+        let self_pid = std::process::id();
+        let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+        if snap == INVALID_HANDLE_VALUE || snap.is_null() {
+            return 0;
+        }
+
+        let mut pids: Vec<u32> = Vec::new();
+        let mut entry: PROCESSENTRY32W = unsafe { zeroed() };
+        entry.dwSize = size_of::<PROCESSENTRY32W>() as u32;
+
+        let mut ok = unsafe { Process32FirstW(snap, &mut entry) };
+        while ok != 0 {
+            if entry.th32ProcessID != self_pid && entry.th32ProcessID > 4 {
+                let end = entry
+                    .szExeFile
+                    .iter()
+                    .position(|&c| c == 0)
+                    .unwrap_or(entry.szExeFile.len());
+                let name = OsString::from_wide(&entry.szExeFile[..end])
+                    .to_string_lossy()
+                    .to_ascii_lowercase();
+                if name == "claude.exe" || name == "claude-desktop.exe" {
+                    pids.push(entry.th32ProcessID);
+                }
+            }
+            entry.dwSize = size_of::<PROCESSENTRY32W>() as u32;
+            ok = unsafe { Process32NextW(snap, &mut entry) };
+        }
+        unsafe {
+            CloseHandle(snap);
+        }
+
+        let mut killed = 0usize;
+        for pid in pids {
+            let h = unsafe { OpenProcess(PROCESS_TERMINATE, 0, pid) };
+            if !h.is_null() {
+                let rc = unsafe { TerminateProcess(h, 1) };
+                unsafe {
+                    CloseHandle(h);
+                }
+                if rc != 0 {
+                    killed += 1;
+                }
+            }
+        }
+        if killed > 0 {
+            logger.info(
+                LogKind::App,
+                format!("已精准结束 {} 个官方 Claude 桌面端进程以释放文件锁", killed),
+            );
+        }
+        killed
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let self_pid = std::process::id() as i32;
+        let mut pids: Vec<i32> = Vec::new();
+
+        if let Ok(out) = Command::new("/bin/ps")
+            .args(["-axo", "pid=,args="])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+        {
+            if out.status.success() {
+                let text = String::from_utf8_lossy(&out.stdout);
+                for line in text.lines() {
+                    let trimmed = line.trim_start();
+                    let Some((pid_str, args_str)) = trimmed.split_once(char::is_whitespace) else {
+                        continue;
+                    };
+                    let Ok(pid) = pid_str.trim().parse::<i32>() else {
+                        continue;
+                    };
+                    if pid <= 1 || pid == self_pid {
+                        continue;
+                    }
+                    let first_tok = args_str.split_whitespace().next().unwrap_or("");
+                    let is_official_claude = args_str.contains("/Claude.app/")
+                        || first_tok.ends_with("/Claude")
+                        || first_tok == "Claude";
+                    if is_official_claude && !args_str.to_ascii_lowercase().contains("claude-safe-lite") {
+                        pids.push(pid);
+                    }
+                }
+            }
+        }
+
+        if pids.is_empty() {
+            return 0;
+        }
+
+        for &pid in &pids {
+            unsafe {
+                let _ = libc::kill(pid, libc::SIGTERM);
+            }
+        }
+        std::thread::sleep(Duration::from_millis(350));
+
+        let mut killed = 0usize;
+        for &pid in &pids {
+            let alive = unsafe { libc::kill(pid, 0) == 0 };
+            if alive {
+                let rc = unsafe { libc::kill(pid, libc::SIGKILL) };
+                if rc == 0 {
+                    killed += 1;
+                }
+            } else {
+                killed += 1;
+            }
+        }
+        if killed > 0 {
+            logger.info(
+                LogKind::App,
+                format!("已精准结束 {} 个官方 Claude 桌面端进程以释放文件锁", killed),
+            );
+        }
+        killed
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let _ = logger;
+        0
+    }
+}
+
+/// 等待文件锁释放后重试删除目录（最多约 3 秒）
+fn remove_dir_all_with_retry(target: &Path) -> Result<bool, std::io::Error> {
+    if !target.exists() {
+        return Ok(false);
+    }
+
+    let mut last_err: Option<std::io::Error> = None;
+    for attempt in 0..15 {
+        if is_profile_dir_locked(target) {
+            std::thread::sleep(Duration::from_millis(200));
+            continue;
+        }
+        match fs::remove_dir_all(target) {
+            Ok(()) => return Ok(true),
+            Err(err) => {
+                if !target.exists() {
+                    return Ok(true);
+                }
+                last_err = Some(err);
+                if attempt < 14 {
+                    std::thread::sleep(Duration::from_millis(200));
+                }
+            }
+        }
+    }
+
+    match last_err {
+        Some(e) => Err(e),
+        None => Err(std::io::Error::new(
+            std::io::ErrorKind::WouldBlock,
+            "目标目录仍被进程占用，文件锁未能释放",
+        )),
+    }
+}
+
+/// 清理官方 Claude 桌面端残余配置与缓存目录（双端适配，绝不触碰任何日常浏览器数据）
+fn clean_official_claude_desktop_residual_dirs(
+    logger: &Logger,
+    cleaned_items: &mut Vec<String>,
+    warnings: &mut Vec<String>,
+) {
+    let mut targets: Vec<(&'static str, PathBuf)> = Vec::new();
+
+    #[cfg(windows)]
+    {
+        if let Some(appdata) = std::env::var_os("APPDATA") {
+            targets.push(("官方 Claude 桌面端配置 (%APPDATA%\\Claude)", PathBuf::from(appdata).join("Claude")));
+        }
+        if let Some(local_appdata) = std::env::var_os("LOCALAPPDATA") {
+            targets.push(("官方 Claude 桌面端缓存 (%LOCALAPPDATA%\\Claude)", PathBuf::from(local_appdata).join("Claude")));
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(home) = dirs::home_dir() {
+            targets.push((
+                "官方 Claude 桌面端配置 (Application Support/Claude)",
+                home.join("Library/Application Support/Claude"),
+            ));
+            targets.push((
+                "官方 Claude 桌面端缓存 (com.anthropic.claudefordesktop)",
+                home.join("Library/Caches/com.anthropic.claudefordesktop"),
+            ));
+            targets.push((
+                "官方 Claude 桌面端更新缓存 (ShipIt)",
+                home.join("Library/Caches/com.anthropic.claudefordesktop.ShipIt"),
+            ));
+        }
+    }
+
+    for (label, path) in targets {
+        if path.exists() {
+            match remove_dir_all_with_retry(&path) {
+                Ok(true) => {
+                    logger.info(LogKind::App, format!("已清理{}", label));
+                    cleaned_items.push(label.to_string());
+                }
+                Ok(false) => {}
+                Err(err) => {
+                    let warn_msg = format!("{} 清理未完全完成: {}", label, err);
+                    logger.warn(LogKind::App, &warn_msg);
+                    warnings.push(warn_msg);
+                }
+            }
+        }
+    }
+}
+
+/// 仅清理指定主目录下的 Claude CLI 登录态与会话凭证缓存；
+/// 铁律：严禁删除用户自定义的 `CLAUDE.md`、`settings.json`、`rules/`、`commands/`、`skills/` 等文件！
+pub fn purify_claude_cli_auth_in_home(
+    home_dir: &Path,
+    clear_macos_keychain: bool,
+    logger: &Logger,
+) -> (Vec<String>, Vec<String>) {
+    let mut cleaned: Vec<String> = Vec::new();
+    let mut warnings: Vec<String> = Vec::new();
+
+    let dot_claude = home_dir.join(".claude");
+    if dot_claude.is_dir() {
+        for rel_file in [
+            ".credentials.json",
+            "credentials.json",
+            "auth.json",
+            "oauth.json",
+            "auth_cache.json",
+        ] {
+            let p = dot_claude.join(rel_file);
+            if p.is_file() {
+                match fs::remove_file(&p) {
+                    Ok(()) => cleaned.push(format!("Claude CLI 凭据文件 (~/.claude/{})", rel_file)),
+                    Err(e) => warnings.push(format!("移除 ~/.claude/{} 失败: {}", rel_file, e)),
+                }
+            }
+        }
+
+        for rel_dir in ["statsig", "session-env", "cache"] {
+            let d = dot_claude.join(rel_dir);
+            if d.is_dir() {
+                match remove_dir_all_with_retry(&d) {
+                    Ok(true) => cleaned.push(format!("Claude CLI 会话缓存 (~/.claude/{})", rel_dir)),
+                    Ok(false) => {}
+                    Err(e) => warnings.push(format!("清理 ~/.claude/{} 失败: {}", rel_dir, e)),
+                }
+            }
+        }
+    }
+
+    // 精准剥离 ~/.claude.json 中的 OAuth 账号与设备追踪键，完整保留 mcpServers / projects 等用户配置
+    let dot_claude_json = home_dir.join(".claude.json");
+    if dot_claude_json.is_file() {
+        if let Ok(raw) = fs::read_to_string(&dot_claude_json) {
+            if let Ok(mut val) = serde_json::from_str::<serde_json::Value>(&raw) {
+                if let Some(obj) = val.as_object_mut() {
+                    let mut removed_keys = 0usize;
+                    for auth_key in [
+                        "oauthAccount",
+                        "userID",
+                        "anonymousId",
+                        "cachedStatsigGates",
+                        "cachedDynamicConfigs",
+                        "oauthAccessToken",
+                        "oauthRefreshToken",
+                    ] {
+                        if obj.remove(auth_key).is_some() {
+                            removed_keys += 1;
+                        }
+                    }
+                    if removed_keys > 0 {
+                        if let Ok(new_json) = serde_json::to_string_pretty(&val) {
+                            let tmp = home_dir.join(".claude.json.tmp");
+                            if fs::write(&tmp, new_json.as_bytes()).is_ok()
+                                && fs::rename(&tmp, &dot_claude_json).is_ok()
+                            {
+                                cleaned.push("Claude CLI 账号会话键 (~/.claude.json)".to_string());
+                            } else {
+                                let _ = fs::remove_file(&tmp);
+                                warnings.push("写回 ~/.claude.json 脱敏认证键失败".to_string());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    if clear_macos_keychain {
+        let _ = Command::new("/usr/bin/security")
+            .args(["delete-generic-password", "-s", "Claude Code-credentials"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = clear_macos_keychain;
+
+    if !cleaned.is_empty() {
+        logger.info(
+            LogKind::App,
+            format!("已安全重置 Claude CLI 登录认证缓存（已完整保留 CLAUDE.md 与自定义规则）: {:?}", cleaned),
+        );
+    }
+
+    (cleaned, warnings)
+}
+
+/// 执行「一键净化环境」（v2.1 核心模块 1：精准防锁死 + 分级安全清理 + 自动重建与隐私锁死 + 绝不删永久配置区）
+pub fn execute_purify_environment(
+    options: &PurifyEnvOptions,
+    browser_launcher: &BrowserLauncher,
+    proxy_store: &ProxyStore,
+    logger: &Logger,
+) -> Result<PurifySummary, HumanizedError> {
+    execute_purify_environment_inner(options, browser_launcher, proxy_store, logger, true)
+}
+
+/// 仅供自动化集成测试使用的纯沙盒隔离净化入口（绝不触碰宿主机官方 Claude 桌面端进程或配置目录）
+pub fn execute_purify_environment_isolated_for_test(
+    options: &PurifyEnvOptions,
+    browser_launcher: &BrowserLauncher,
+    proxy_store: &ProxyStore,
+    logger: &Logger,
+) -> Result<PurifySummary, HumanizedError> {
+    execute_purify_environment_inner(options, browser_launcher, proxy_store, logger, false)
+}
+
+fn execute_purify_environment_inner(
+    options: &PurifyEnvOptions,
+    browser_launcher: &BrowserLauncher,
+    proxy_store: &ProxyStore,
+    logger: &Logger,
+    touch_host_desktop: bool,
+) -> Result<PurifySummary, HumanizedError> {
+    if !options.clean_current_node_and_desktop
+        && !options.clean_all_nodes_sandbox
+        && !options.reset_claude_cli_auth
+    {
+        return Err(HumanizedError::new(
+            "PURIFY_NOTHING_SELECTED",
+            "请至少勾选一项要净化的内容",
+            "No purify option selected",
+            Some(logger),
+        ));
+    }
+
+    // 1. 清理前精准防锁死：仅终止「本软件拉起的沙盒 Brave」与（生产态下）「官方 Claude 桌面端」进程
+    browser_launcher.force_kill("执行一键净化环境");
+    let sandbox_dir = proxy_store.sandbox_dir();
+    let _ = kill_sandbox_brave_processes(&sandbox_dir, logger);
+    if touch_host_desktop {
+        let _ = kill_official_claude_desktop_processes(logger);
+    }
+    std::thread::sleep(Duration::from_millis(250));
+
+    let mut cleaned_items: Vec<String> = Vec::new();
+    let mut warnings: Vec<String> = Vec::new();
+
+    // 2. 分级清理沙盒区（绝不触碰 config/ 永久配置区与任何日常浏览器）
+    if options.clean_all_nodes_sandbox {
+        if sandbox_dir.exists() {
+            remove_dir_all_with_retry(&sandbox_dir).map_err(|e| {
+                HumanizedError::new(
+                    "PURIFY_SANDBOX_FAILED",
+                    "清理全部节点隔离沙盒失败（文件仍被占用） → 请先关闭全部安全浏览器窗口后重试",
+                    e.to_string(),
+                    Some(logger),
+                )
+            })?;
+        }
+        fs::create_dir_all(&sandbox_dir).map_err(|e| {
+            HumanizedError::new(
+                "PURIFY_REBUILD_FAILED",
+                "重建沙盒目录失败 → 请检查磁盘权限",
+                e.to_string(),
+                Some(logger),
+            )
+        })?;
+        // 仅重置多账号环境索引回默认环境，严禁清空授权和代理节点
+        let _ = proxy_store.reset_store_ext(false, false, true);
+        cleaned_items.push("全部代理节点的独立浏览器沙盒数据".to_string());
+    } else if options.clean_current_node_and_desktop {
+        if let Some(active_proxy_id) = proxy_store.active_proxy_id() {
+            let prefix = format!("{}__env_", active_proxy_id);
+            let mut removed_node_dirs = 0usize;
+            if sandbox_dir.is_dir() {
+                if let Ok(entries) = fs::read_dir(&sandbox_dir) {
+                    for entry in entries.flatten() {
+                        let fname = entry.file_name().to_string_lossy().to_string();
+                        if fname == active_proxy_id || fname.starts_with(&prefix) {
+                            match remove_dir_all_with_retry(&entry.path()) {
+                                Ok(true) => removed_node_dirs += 1,
+                                Ok(false) => {}
+                                Err(err) => {
+                                    return Err(HumanizedError::new(
+                                        "PURIFY_NODE_SANDBOX_FAILED",
+                                        "清理当前节点浏览器沙盒失败（文件仍被占用） → 请确认安全浏览器已退出后重试",
+                                        err.to_string(),
+                                        Some(logger),
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if removed_node_dirs > 0 {
+                cleaned_items.push("当前选中代理节点的独立沙盒环境".to_string());
+            } else {
+                cleaned_items.push("当前节点沙盒已重置为全新状态".to_string());
+            }
+        }
+    }
+
+    // 3. 清理官方 Claude 桌面端残余目录（生产模式执行，单元测试隔离跳过）
+    if touch_host_desktop
+        && (options.clean_current_node_and_desktop || options.clean_all_nodes_sandbox)
+    {
+        clean_official_claude_desktop_residual_dirs(logger, &mut cleaned_items, &mut warnings);
+    }
+
+    // 4. 可选：重置 Claude CLI 登录认证缓存（严禁触碰 CLAUDE.md 与自定义规则）
+    if options.reset_claude_cli_auth {
+        if let Some(home_dir) = dirs::home_dir() {
+            let (cli_cleaned, cli_warns) =
+                purify_claude_cli_auth_in_home(&home_dir, true, logger);
+            cleaned_items.extend(cli_cleaned);
+            warnings.extend(cli_warns);
+        }
+    }
+
+    // 5. 净化后自动重建沙盒并立即重新写入 Brave 隐私防泄露配置（禁定位 + WebRTC 防泄露）
+    let _ = fs::create_dir_all(&sandbox_dir);
+    if let Some(active_proxy_id) = proxy_store.active_proxy_id() {
+        let active_env_id = proxy_store.active_browser_env_id();
+        let active_profile_dir = proxy_store.profile_dir_for_env(&active_proxy_id, &active_env_id);
+        if let Err(err) = ensure_brave_privacy_preferences(&active_profile_dir) {
+            logger.warn(
+                LogKind::App,
+                format!("净化后重写 Brave 隐私防泄露配置失败: {}", err),
+            );
+        } else {
+            cleaned_items.push("已自动重建沙盒并锁死 Brave 禁定位与 WebRTC 防泄露策略".to_string());
+        }
+    }
+
+    // 6. 在永久配置区记录已完成首次净化标记
+    proxy_store.mark_initial_purified().map_err(|e| {
+        HumanizedError::new(
+            "PURIFY_STATE_SAVE_FAILED",
+            "保存净化状态标记失败",
+            e.to_string(),
+            Some(logger),
+        )
+    })?;
+
+    let headline = "本地登录痕迹与残余配置已彻底清空。".to_string();
+    let message =
+        "本地登录痕迹与残余配置已彻底清空。若用于注册或切换新账号，请确保同时更换干净的独立 IP。"
+            .to_string();
+    logger.info(
+        LogKind::App,
+        format!("已完成一键净化环境: {}", cleaned_items.join("；")),
+    );
+
+    Ok(PurifySummary {
+        headline,
+        message,
+        cleaned_items,
+        warnings,
+        has_initial_purified: true,
+    })
+}
+
+/// 执行「重置环境」（兼容保留给阶段三旧测试与底层调用）
 pub fn execute_reset_environment(
     options: &ResetEnvOptions,
     browser_launcher: &BrowserLauncher,
@@ -905,6 +1437,75 @@ pub fn show_save_log_dialog(default_file_name: &str) -> Option<PathBuf> {
     #[cfg(all(unix, not(target_os = "macos")))]
     {
         dirs::download_dir().map(|d| d.join(default_file_name))
+    }
+}
+
+/// 调用系统原生「选择文件」对话框定位本地 Brave 浏览器路径（Windows & macOS 双端适配）
+pub fn show_pick_brave_dialog() -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        use std::mem::{size_of, zeroed};
+        use std::os::windows::ffi::OsStringExt;
+        use windows_sys::Win32::UI::Controls::Dialogs::{
+            GetOpenFileNameW, OFN_FILEMUSTEXIST, OFN_PATHMUSTEXIST, OPENFILENAMEW,
+        };
+
+        let mut file_buf: Vec<u16> = vec![0u16; 1024];
+        let filter_str = "Brave 浏览器 (brave.exe)\0brave.exe\0可执行程序 (*.exe)\0*.exe\0\0";
+        let filter_wide: Vec<u16> = filter_str.encode_utf16().collect();
+        let title: Vec<u16> = "手动选择 Brave 浏览器 (brave.exe)\0".encode_utf16().collect();
+
+        let mut ofn: OPENFILENAMEW = unsafe { zeroed() };
+        ofn.lStructSize = size_of::<OPENFILENAMEW>() as u32;
+        ofn.lpstrFilter = filter_wide.as_ptr();
+        ofn.lpstrFile = file_buf.as_mut_ptr();
+        ofn.nMaxFile = file_buf.len() as u32;
+        ofn.lpstrTitle = title.as_ptr();
+        ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST;
+
+        let accepted = unsafe { GetOpenFileNameW(&mut ofn) };
+        if accepted == 0 {
+            return None;
+        }
+
+        let len = file_buf
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(file_buf.len());
+        if len == 0 {
+            None
+        } else {
+            Some(PathBuf::from(OsString::from_wide(&file_buf[..len])))
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let script = "POSIX path of (choose file with prompt \"请选择 Brave Browser.app\" default location (POSIX file \"/Applications\"))";
+        let out = Command::new("/usr/bin/osascript")
+            .arg("-e")
+            .arg(script)
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let raw = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        let chosen = if raw.len() > 1 {
+            raw.trim_end_matches('/').to_string()
+        } else {
+            raw
+        };
+        if chosen.is_empty() {
+            None
+        } else {
+            Some(PathBuf::from(chosen))
+        }
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        None
     }
 }
 
