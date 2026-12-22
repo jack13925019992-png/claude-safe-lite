@@ -894,10 +894,9 @@ fn normalize_path_str(raw: &str) -> String {
     let trimmed = raw.trim().trim_matches('"').trim_matches('\'');
     #[cfg(windows)]
     {
-        trimmed
-            .replace('/', "\\")
-            .trim_end_matches('\\')
-            .to_ascii_lowercase()
+        let slashed = trimmed.replace('/', "\\");
+        let without_unc = slashed.strip_prefix(r"\\?\").unwrap_or(&slashed);
+        without_unc.trim_end_matches('\\').to_ascii_lowercase()
     }
     #[cfg(not(windows))]
     {

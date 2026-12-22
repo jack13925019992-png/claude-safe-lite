@@ -301,7 +301,7 @@ async fn case3_force_kill_crash_immediate_reopen_recovers_with_zero_error() {
     let crashed_pid = first_meta.pid;
     plant_fake_chromium_lock(&profile_dir, crashed_pid);
 
-    // 模拟外部强杀崩溃（kill -9 / TerminateProcess），不经过优雅退出
+    // 模拟外部强杀崩溃（kill -9 / 强终止整棵崩溃进程树），不经过优雅退出
     #[cfg(unix)]
     unsafe {
         let _ = libc::kill(-(crashed_pid as i32), libc::SIGKILL);
@@ -309,10 +309,18 @@ async fn case3_force_kill_crash_immediate_reopen_recovers_with_zero_error() {
     }
     #[cfg(windows)]
     {
+        use std::os::windows::process::CommandExt;
         use windows_sys::Win32::Foundation::CloseHandle;
         use windows_sys::Win32::System::Threading::{
-            OpenProcess, TerminateProcess, PROCESS_TERMINATE,
+            OpenProcess, TerminateProcess, CREATE_NO_WINDOW, PROCESS_TERMINATE,
         };
+        let _ = Command::new("taskkill.exe")
+            .args(["/F", "/T", "/PID", &crashed_pid.to_string()])
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
         let h = unsafe { OpenProcess(PROCESS_TERMINATE, 0, crashed_pid) };
         if !h.is_null() {
             unsafe {
@@ -323,7 +331,7 @@ async fn case3_force_kill_crash_immediate_reopen_recovers_with_zero_error() {
     }
 
     // 短暂等待 OS 回收已强杀进程（无需等监控协程 1 秒轮询，直接立刻重开验证自愈！）
-    tokio::time::sleep(Duration::from_millis(180)).await;
+    tokio::time::sleep(Duration::from_millis(350)).await;
 
     let lease2 = forwarder_mgr
         .acquire_lease(dummy_upstream(), LeaseOwner::SafeBrowser)
@@ -371,17 +379,24 @@ fn case4_precise_isolated_termination_preserves_unrelated_normal_process() {
     let mock_brave = create_mock_isolated_brave_script(&dir, "mock4");
 
     // 1. 启动一个带隔离 `--user-data-dir=<profile_dir>` 的模拟隔离 Brave 进程
-    let mut isolated_proc = Command::new(&mock_brave)
+    let mut iso_cmd = Command::new(&mock_brave);
+    iso_cmd
         .arg(format!("--user-data-dir={}", profile_dir.to_string_lossy()))
         .arg("--no-first-run")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("启动模拟隔离进程失败");
+        .stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
+        iso_cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let mut isolated_proc = iso_cmd.spawn().expect("启动模拟隔离进程失败");
 
     // 2. 启动一个模拟用户日常普通 Brave 进程（带不同目录，绝不可被误杀！）
-    let mut normal_proc = Command::new(&mock_brave)
+    let mut norm_cmd = Command::new(&mock_brave);
+    norm_cmd
         .arg(format!(
             "--user-data-dir={}",
             normal_profile_dir.to_string_lossy()
@@ -389,11 +404,16 @@ fn case4_precise_isolated_termination_preserves_unrelated_normal_process() {
         .arg("--normal-daily-session")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("启动模拟日常浏览器进程失败");
+        .stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
+        norm_cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let mut normal_proc = norm_cmd.spawn().expect("启动模拟日常浏览器进程失败");
 
-    std::thread::sleep(Duration::from_millis(200));
+    std::thread::sleep(Duration::from_millis(350));
     assert!(is_pid_alive(isolated_proc.id()));
     assert!(is_pid_alive(normal_proc.id()));
 

@@ -1309,18 +1309,28 @@ impl BrowserLauncher {
         let detected = detect_browser(custom_browser_path, Some(&self.logger))?;
         let forwarder_port = forwarder_lease.port();
 
-        // 2. 校验当前内存托管会话（若是同一隔离目录，支持优先无感唤起；否则先检查其物理进程是否实际已退出）
+        // 2. 校验当前内存托管会话（若是同一隔离目录，支持优先无感唤起；否则先检查其物理主进程是否实际已退出）
         let mut stale_active_session_cleared = false;
         {
             let mut guard = self.active.lock().unwrap_or_else(|p| p.into_inner());
-            if let Some(ref existing) = *guard {
-                let existing_alive = existing.sandbox.is_alive()
-                    || ProcessLockManager::has_verified_active_process(
-                        &existing.profile_dir,
-                        Some(&existing.browser.path),
-                    );
+            if let Some(ref mut existing) = *guard {
+                let verified_profile_alive = ProcessLockManager::has_verified_active_process(
+                    &existing.profile_dir,
+                    Some(&existing.browser.path),
+                );
+                // 若锁文件记录的主进程 PID 已死且全系统已无匹配当前 userDataDir 的隔离进程，
+                // 说明主浏览器已崩溃退出（即使沙箱内仍残留 crashpad/辅助子进程），应立即清理残余并自愈放行！
+                let main_pid_dead = ProcessLockManager::read_lock_metadata(&existing.profile_dir)
+                    .map(|m| !crate::process_lock::is_pid_alive(m.pid))
+                    .unwrap_or(false);
+                let existing_alive = if !verified_profile_alive && main_pid_dead {
+                    false
+                } else {
+                    existing.sandbox.is_alive() || verified_profile_alive
+                };
                 if !existing_alive {
-                    // 内存会话已失活但后台监控尚未回收：立即自愈清理
+                    // 内存会话主进程已失活：终止可能残留的辅助子进程并立即自愈清理锁文件
+                    existing.sandbox.terminate_all();
                     let dead_dir = existing.profile_dir.clone();
                     let _ = guard.take();
                     let _ = ProcessLockManager::cleanup_lock_files(&dead_dir);
