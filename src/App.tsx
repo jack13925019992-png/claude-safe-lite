@@ -70,9 +70,21 @@ import type {
   WatchdogAlertPayload,
 } from "./types";
 
-const IS_MAC =
+const IS_MAC_FALLBACK =
   typeof navigator !== "undefined" &&
   /Mac|iPod|iPhone|iPad/i.test(navigator.userAgent);
+
+const THEME_LABELS: Record<ThemeMode, string> = {
+  system: "自动",
+  light: "浅色",
+  dark: "深色",
+};
+
+const THEME_FULL_LABELS: Record<ThemeMode, string> = {
+  system: "跟随系统",
+  light: "浅色",
+  dark: "深色",
+};
 
 const DEFAULT_FIVE_ITEMS: CheckItemResult[] = [
   {
@@ -156,7 +168,9 @@ export default function App() {
     machineBound: false,
     expiredMessage: null,
   });
-  const [appVersion, setAppVersion] = useState("2.1.0");
+  const [appVersion, setAppVersion] = useState("2.2.0");
+  const [appPlatform, setAppPlatform] = useState<string | null>(null);
+  const isMac = appPlatform ? appPlatform === "macos" : IS_MAC_FALLBACK;
   const [proxies, setProxies] = useState<ProxyView[]>([]);
   const [activeProxyId, setActiveProxyId] = useState<string | null>(null);
   const [settings, setSettings] = useState<AppSettings>({
@@ -256,6 +270,13 @@ export default function App() {
   const [lastCheckEpochMs, setLastCheckEpochMs] = useState<number | null>(null);
   const [nowEpochMs, setNowEpochMs] = useState<number>(() => Date.now());
   const didBootRef = useRef(false);
+  const settingsRef = useRef<AppSettings>(settings);
+  const themeDesiredRef = useRef<ThemeMode | null>(null);
+  const themePersistingRef = useRef(false);
+
+  useEffect(() => {
+    settingsRef.current = settings;
+  }, [settings]);
 
   const showToast = useCallback((msg: string) => {
     setToastMessage(msg);
@@ -283,6 +304,9 @@ export default function App() {
   const refreshFullState = useCallback(async () => {
     const st = await api.getAppState();
     setAppVersion(st.appVersion || "2.1.0");
+    if (st.platform) {
+      setAppPlatform(st.platform);
+    }
     setLicense(st.license);
     setProxies(st.proxies);
     setActiveProxyId(st.activeProxyId);
@@ -503,9 +527,9 @@ export default function App() {
       setBraveGuideInfo(info);
     } catch {
       setBraveGuideInfo({
-        osLabel: IS_MAC ? "macOS" : "Windows",
+        osLabel: isMac ? "macOS" : "Windows",
         archLabel: "x64",
-        platformLabel: IS_MAC ? "macOS" : "Windows 64位",
+        platformLabel: isMac ? "macOS" : "Windows 64位",
         downloadUrl: "https://brave.com/download/",
         fallbackUrl: "https://brave.com/download/",
       });
@@ -552,23 +576,39 @@ export default function App() {
 
   const handleCycleThemeMode = async () => {
     const order: ThemeMode[] = ["system", "light", "dark"];
+    const currentMode = themeDesiredRef.current ?? settingsRef.current.themeMode;
     const nextMode =
-      order[(order.indexOf(settings.themeMode) + 1) % order.length];
-    const labelMap: Record<ThemeMode, string> = {
-      system: "跟随系统",
-      light: "浅色模式",
-      dark: "深色模式",
-    };
+      order[(order.indexOf(currentMode) + 1) % order.length];
+
+    // 乐观更新：连点/双击即时切换外观，零阻塞、不重跑代理检测、不重建或失焦窗口
+    themeDesiredRef.current = nextMode;
+    setSettings((prev) => ({ ...prev, themeMode: nextMode }));
     setTopError(null);
+    showToast(`已切换界面外观：${THEME_FULL_LABELS[nextMode]}`);
+
+    // 串行合批持久化，防止高频连点并发写配置竞态
+    if (themePersistingRef.current) {
+      return;
+    }
+    themePersistingRef.current = true;
     try {
-      const saved = await api.updateSettings({
-        ...settings,
-        themeMode: nextMode,
-      });
-      setSettings(saved);
-      showToast(`已切换外观主题：${labelMap[nextMode]}`);
+      while (themeDesiredRef.current !== null) {
+        const targetMode: ThemeMode = themeDesiredRef.current;
+        const saved = await api.updateSettings({
+          ...settingsRef.current,
+          themeMode: targetMode,
+        });
+        // 若用户在持久化期间未再次点击，则同步落盘结果并结束循环
+        if (themeDesiredRef.current === targetMode) {
+          themeDesiredRef.current = null;
+          setSettings(saved);
+        }
+      }
     } catch (err) {
+      themeDesiredRef.current = null;
       setTopError(normalizeError(err));
+    } finally {
+      themePersistingRef.current = false;
     }
   };
 
@@ -966,8 +1006,14 @@ export default function App() {
 
   return (
     <div className="app-layout">
-      {/* 1. 顶部工具栏（右侧双排精对齐） */}
-      <header className="header-bar">
+      {/* 1. 顶部工具栏（右侧双排精对齐；全区 no-drag 且拦截双击防误触 macOS 标题栏缩放） */}
+      <header
+        className="header-bar"
+        onDoubleClick={(e) => {
+          e.preventDefault();
+          e.stopPropagation();
+        }}
+      >
         <div className="brand-area">
           <div className="shield-badge">
             <ShieldIcon size={20} />
@@ -1068,30 +1114,23 @@ export default function App() {
             <div className="nav-icon-btns">
               <button
                 type="button"
-                className="btn btn-tool btn-ghost tooltip-anchor"
-                data-tooltip={`当前外观：${
-                  settings.themeMode === "system"
-                    ? "跟随系统"
-                    : settings.themeMode === "light"
-                      ? "浅色"
-                      : "深色"
-                }（点击切换）`}
+                className="btn btn-tool btn-ghost btn-theme-toggle tooltip-anchor"
+                data-tooltip={`点击切换界面外观：跟随系统 / 浅色 / 深色（当前：${THEME_FULL_LABELS[settings.themeMode]}）`}
+                aria-label={`切换界面外观，当前：${THEME_FULL_LABELS[settings.themeMode]}`}
+                onDoubleClick={(e) => {
+                  e.preventDefault();
+                  e.stopPropagation();
+                }}
                 onClick={() => void handleCycleThemeMode()}
               >
                 {settings.themeMode === "light" ? (
-                  <SunIcon size={14} className="text-amber" />
+                  <SunIcon size={14} className="theme-toggle-icon" />
                 ) : settings.themeMode === "dark" ? (
-                  <MoonIcon size={14} className="text-blue" />
+                  <MoonIcon size={14} className="theme-toggle-icon" />
                 ) : (
-                  <AutoThemeIcon size={14} />
+                  <AutoThemeIcon size={14} className="theme-toggle-icon" />
                 )}
-                <span>
-                  {settings.themeMode === "light"
-                    ? "浅色"
-                    : settings.themeMode === "dark"
-                      ? "深色"
-                      : "自动"}
-                </span>
+                <span>外观: {THEME_LABELS[settings.themeMode]}</span>
               </button>
               <button
                 type="button"
@@ -1294,44 +1333,60 @@ export default function App() {
           ) : (
             <>
               <div className="five-lights-grid">
-                {displayItems.map((item) => (
-                  <div
-                    key={item.id}
-                    className={`light-card status-${item.status}`}
-                  >
-                    <div className="light-card-top">
-                      <span className="light-index tabular-nums">
-                        0{item.index}
-                      </span>
-                      <span
-                        className={`critical-tag ${item.critical ? "crit" : "warn"}`}
-                      >
-                        {item.critical ? "关键" : "参考"}
-                      </span>
-                    </div>
-
-                    <div className="light-lamp-row">
-                      <span className={`lamp-orb ${item.status}`} />
-                      <span className="light-name">{item.title}</span>
-                    </div>
-
+                {displayItems.map((item) => {
+                  const displayConclusion =
+                    item.status === "pending" || item.status === "checking"
+                      ? statusLabelText(item.status)
+                      : item.summary;
+                  const showFullTooltip =
+                    item.id === "dns_leak" || displayConclusion.length > 12;
+                  return (
                     <div
-                      className={`light-conclusion status-text-${item.status}`}
-                      title={item.summary}
+                      key={item.id}
+                      className={`light-card status-${item.status}${
+                        showFullTooltip ? " tooltip-anchor light-card-tip" : ""
+                      }${item.index >= 4 ? " tooltip-align-right" : " tooltip-align-left"}`}
+                      data-tooltip={showFullTooltip ? displayConclusion : undefined}
+                      title={displayConclusion}
                     >
-                      {item.status === "pending" || item.status === "checking"
-                        ? statusLabelText(item.status)
-                        : item.summary}
-                    </div>
+                      <div className="light-card-top">
+                        <span className="light-index tabular-nums">
+                          0{item.index}
+                        </span>
+                        <span
+                          className={`critical-tag ${item.critical ? "crit" : "warn"}`}
+                        >
+                          {item.critical ? "关键" : "参考"}
+                        </span>
+                      </div>
 
-                    <div className="light-meta tabular-nums">
-                      <span>{statusLabelText(item.status)}</span>
-                      {item.latencyMs !== null && (
-                        <span>· {item.latencyMs}ms</span>
-                      )}
+                      <div className="light-lamp-row">
+                        <span className={`lamp-orb ${item.status}`} />
+                        <span className="light-name">{item.title}</span>
+                      </div>
+
+                      <div
+                        className={`light-conclusion status-text-${item.status}`}
+                        title={displayConclusion}
+                      >
+                        {displayConclusion}
+                      </div>
+
+                      <div className="light-meta tabular-nums">
+                        <span
+                          className={`light-status-label status-meta-${item.status}`}
+                        >
+                          {statusLabelText(item.status)}
+                        </span>
+                        {item.latencyMs !== null && (
+                          <span className="light-latency">
+                            · {item.latencyMs}ms
+                          </span>
+                        )}
+                      </div>
                     </div>
-                  </div>
-                ))}
+                  );
+                })}
               </div>
 
               {itemIssues.length > 0 && (
@@ -1516,11 +1571,15 @@ export default function App() {
                   </span>
                 </div>
                 <div className="tool-cli-controls">
-                  <div className="cli-input-wrap">
+                  <div
+                    className={`cli-input-wrap${
+                      recentCliWorkdirs.length > 0 ? " has-history" : ""
+                    }`}
+                  >
                     <input
                       type="text"
                       className="form-input form-input-sm"
-                      placeholder="拖入文件夹或输入工作目录（留空默认主目录）"
+                      placeholder="拖入文件夹或输入路径（留空默认用户目录）"
                       value={cliWorkdir}
                       onChange={(e) => setCliWorkdir(e.target.value)}
                       onFocus={() => {
@@ -1625,9 +1684,9 @@ export default function App() {
                 <div className="tool-info">
                   <strong>启动 Claude 桌面客户端</strong>
                   <span>
-                    {IS_MAC
+                    {isMac
                       ? "自动探测 /Applications/Claude.app · 注入安全代理转发参数"
-                      : "兼容官方 MSIX 与独立桌面版 · 自动注入安全代理转发参数"}
+                      : "自动探测本地已安装的 Claude 桌面客户端（兼容 MSIX 与独立版）· 注入安全代理转发参数"}
                   </span>
                 </div>
                 <button

@@ -21,7 +21,9 @@ pub mod watchdog;
 pub mod wv2_embedded;
 
 use std::sync::{Arc, Mutex};
-use tauri::{AppHandle, DragDropEvent, Emitter, Manager, Theme, WebviewWindow, WindowEvent};
+use tauri::{
+    AppHandle, DragDropEvent, Emitter, LogicalSize, Manager, Theme, WebviewWindow, WindowEvent,
+};
 
 use crate::autostart::parse_silent_launch_flag;
 use crate::browser_launcher::BrowserLauncher;
@@ -261,7 +263,83 @@ impl AppContext {
     }
 }
 
+/// 主窗口期望尺寸与最小尺寸（按屏幕可用工作区动态封顶，绝不撑爆小屏）
+pub const WINDOW_DEFAULT_WIDTH: f64 = 960.0;
+pub const WINDOW_DEFAULT_HEIGHT: f64 = 700.0;
+pub const WINDOW_MIN_WIDTH: f64 = 860.0;
+pub const WINDOW_MIN_HEIGHT: f64 = 580.0;
+/// 窗口初始高度严格不超过当前显示器可用工作区高度的 84%（落于 82%~85% 安全区间）
+pub const WINDOW_MAX_HEIGHT_WORKAREA_RATIO: f64 = 0.84;
+pub const WINDOW_MAX_WIDTH_WORKAREA_RATIO: f64 = 0.92;
+
+/// 计算经当前显示器可用工作区约束后的主窗口初始尺寸与最小尺寸
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ConstrainedWindowSize {
+    pub width: f64,
+    pub height: f64,
+    pub min_width: f64,
+    pub min_height: f64,
+}
+
+/// 根据显示器可用工作区（逻辑像素）计算安全的窗口尺寸：
+/// - 初始高度严格封顶在可用工作区高度的 84% 以内，且不超过默认值（700px），防止在 MacBook 或高缩放 Windows 屏上过高顶出边缘；
+/// - 最小尺寸同步向下收敛，确保 `min_height <= height`、`min_width <= width`。
+pub fn compute_constrained_window_size(
+    work_area_logical_width: f64,
+    work_area_logical_height: f64,
+) -> ConstrainedWindowSize {
+    let safe_max_w = if work_area_logical_width > 320.0 {
+        (work_area_logical_width * WINDOW_MAX_WIDTH_WORKAREA_RATIO).floor()
+    } else {
+        WINDOW_DEFAULT_WIDTH
+    };
+    let safe_max_h = if work_area_logical_height > 320.0 {
+        (work_area_logical_height * WINDOW_MAX_HEIGHT_WORKAREA_RATIO).floor()
+    } else {
+        WINDOW_DEFAULT_HEIGHT
+    };
+
+    let width = WINDOW_DEFAULT_WIDTH.min(safe_max_w).max(680.0_f64.min(safe_max_w));
+    let height = WINDOW_DEFAULT_HEIGHT.min(safe_max_h).max(480.0_f64.min(safe_max_h));
+    let min_width = WINDOW_MIN_WIDTH.min(width);
+    let min_height = WINDOW_MIN_HEIGHT.min(height);
+
+    ConstrainedWindowSize {
+        width,
+        height,
+        min_width,
+        min_height,
+    }
+}
+
+/// 启动阶段按当前显示器可用工作区动态收敛主窗口高度与最小尺寸并居中
+pub fn constrain_main_window_to_work_area(window: &WebviewWindow) {
+    let monitor = window
+        .current_monitor()
+        .ok()
+        .flatten()
+        .or_else(|| window.primary_monitor().ok().flatten());
+
+    let Some(monitor) = monitor else {
+        return;
+    };
+
+    let scale = monitor.scale_factor().max(1.0);
+    let work_area = monitor.work_area();
+    let logical_w = work_area.size.width as f64 / scale;
+    let logical_h = work_area.size.height as f64 / scale;
+
+    let constrained = compute_constrained_window_size(logical_w, logical_h);
+    let _ = window.set_min_size(Some(LogicalSize::new(
+        constrained.min_width,
+        constrained.min_height,
+    )));
+    let _ = window.set_size(LogicalSize::new(constrained.width, constrained.height));
+    let _ = window.center();
+}
+
 /// 同步主窗口原生标题栏外观与初始底色（防止浅色模式顶黑脑门及启动瞬间白屏闪烁）
+/// 注意：只更新外观与背景色，严禁销毁/重建/隐藏/最小化窗口，严禁修改窗口尺寸与焦点状态。
 pub fn apply_window_theme(window: &WebviewWindow, mode: ThemeMode) -> ResolvedTheme {
     let target_tauri_theme = match mode {
         ThemeMode::System => None,
@@ -346,8 +424,9 @@ pub fn run() {
             let initial_settings = ctx.proxy_store.get_settings();
             crate::autostart::sync_system_autostart_on_boot(initial_settings.auto_start_enabled);
 
-            // 0. 窗口首次展示前同步对齐原生标题栏外观与背景色（零白屏闪烁 Zero FOUC）
+            // 0. 窗口首次展示前同步对齐原生标题栏外观、背景色与屏幕可用工作区尺寸封顶（零白屏闪烁 Zero FOUC）
             if let Some(main_win) = app.get_webview_window("main") {
+                constrain_main_window_to_work_area(&main_win);
                 let _ = apply_window_theme(&main_win, initial_settings.theme_mode);
                 if !ctx.started_silently {
                     let _ = main_win.show();
@@ -523,6 +602,7 @@ pub fn run() {
                     let is_dark = matches!(theme, Theme::Dark);
                     let app_handle = window.app_handle();
                     if let Some(ctx) = app_handle.try_state::<AppContext>() {
+                        // 仅在「跟随系统」模式下才同步系统主题变更，防止手动锁定浅/深色时反向污染前端 systemIsDark 状态
                         if ctx.proxy_store.get_settings().theme_mode == ThemeMode::System {
                             let bg = if is_dark {
                                 tauri::window::Color(11, 13, 17, 255)
@@ -530,12 +610,12 @@ pub fn run() {
                                 tauri::window::Color(245, 245, 247, 255)
                             };
                             let _ = window.set_background_color(Some(bg));
+                            let _ = app_handle.emit(
+                                EVENT_SYSTEM_THEME_CHANGED,
+                                if is_dark { "dark" } else { "light" },
+                            );
                         }
                     }
-                    let _ = app_handle.emit(
-                        EVENT_SYSTEM_THEME_CHANGED,
-                        if is_dark { "dark" } else { "light" },
-                    );
                 }
                 WindowEvent::DragDrop(drag_event) => {
                     let app_handle = window.app_handle();

@@ -23,6 +23,7 @@
 
   /* 描边与克制阴影 */
   --border-hairline: rgba(255, 255, 255, 0.08);
+  --border-card: rgba(255, 255, 255, 0.08);
   --border-strong: rgba(255, 255, 255, 0.14);
   --border-hover: rgba(255, 255, 255, 0.22);
   --shadow-card: 0 1px 0 rgba(255, 255, 255, 0.03) inset;
@@ -44,6 +45,7 @@
   /* 品牌蓝与主按钮 */
   --apple-blue: #0a84ff;
   --apple-blue-hover: #2492ff;
+  --apple-blue-active: #006be0;
   --apple-blue-soft-bg: rgba(10, 132, 255, 0.14);
   --apple-blue-soft-border: rgba(10, 132, 255, 0.34);
   --text-blue: #60a5fa;
@@ -51,6 +53,8 @@
   --text-blue-tag: #7cc4ff;
   --btn-hero-bg: linear-gradient(180deg, #1b8eff 0%, #006be0 100%);
   --btn-hero-hover: linear-gradient(180deg, #339cff 0%, #0a78f0 100%);
+  --btn-hero-active: linear-gradient(180deg, #0a78f0 0%, #005ec4 100%);
+  --btn-hero-border: rgba(255, 255, 255, 0.16);
   --btn-hero-shadow:
     0 6px 18px rgba(10, 132, 255, 0.28),
     0 1px 0 rgba(255, 255, 255, 0.2) inset;
@@ -58,11 +62,55 @@
   /* 语义色：安全绿 / 告警黄 / 天青蓝 / 危险红 */
   --green: #30d158;
   --text-green: #34d399;
+  --lamp-green-glow: 0 0 8px rgba(48, 209, 88, 0.55);
   --status-green-bg: rgba(48, 209, 88, 0.14);
   --status-green-border: rgba(48, 209, 88, 0.36);
   --status-green-text: #86efac;
   --status-green-card-text: #e6faec;
   --status-green-pill: #5ee27d;
+
+  /* 五项检测卡片专用语义变量（深色保持原貌） */
+  --light-card-bg: #1c202b;
+  --light-card-border: rgba(255, 255, 255, 0.08);
+  --light-card-green-bg: #1c202b;
+  --light-card-green-border: rgba(48, 209, 88, 0.36);
+  --light-card-meta-color: rgba(132, 142, 159, 0.72);
+  --light-pass-label-color: rgba(132, 142, 159, 0.72);
+
+  /* 下拉选择器专用变量（深色保持原貌 + 去原生丑外观） */
+  --select-bg: #1c202b;
+  --select-border: rgba(255, 255, 255, 0.1);
+  --select-border-hover: rgba(255, 255, 255, 0.2);
+  --select-focus-ring: rgba(10, 132, 255, 0.24);
+  --select-chevron: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 24 24' fill='none' stroke='%239aa4b5' stroke-width='2.2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpolyline points='6 9 12 15 18 9'/%3E%3C/svg%3E");
+
+  /* 顶栏与语义胶囊变量（深色保持原貌） */
+  --header-btn-bg: #212634;
+  --header-btn-hover: #2a3041;
+  --header-btn-border: rgba(255, 255, 255, 0.08);
+  --header-btn-text: #f3f5f8;
+  --header-btn-shadow: none;
+  --header-ghost-bg: rgba(255, 255, 255, 0.04);
+  --header-ghost-hover: rgba(255, 255, 255, 0.1);
+  --header-ghost-border: rgba(255, 255, 255, 0.08);
+  --header-ghost-text: #c5ccd8;
+  --safe-pill-on-bg: rgba(48, 209, 88, 0.14);
+  --safe-pill-on-border: rgba(48, 209, 88, 0.36);
+  --safe-pill-on-text: #5ee27d;
+  --safe-pill-on-dot: #5ee27d;
+  --license-pill-bg: rgba(10, 132, 255, 0.14);
+  --license-pill-border: rgba(10, 132, 255, 0.34);
+  --license-pill-text: #93c5fd;
+  --license-pill-link: #60a5fa;
+  --purify-btn-bg: rgba(245, 158, 11, 0.11);
+  --purify-btn-hover: rgba(245, 158, 11, 0.18);
+  --purify-btn-border: rgba(245, 158, 11, 0.4);
+  --purify-btn-text: #fbbf24;
+  --repair-btn-bg: rgba(56, 189, 248, 0.12);
+  --repair-btn-hover: rgba(56, 189, 248, 0.22);
+  --repair-btn-border: rgba(56, 189, 248, 0.34);
+  --repair-btn-text: #56ccf2;
+  --repair-btn-hover-text: #bae6fd;
 
   --amber: #f59e0b;
   --text-amber: #fbbf24;
@@ -113,101 +161,143 @@
 :root[data-theme="light"] {
   color-scheme: light;
 
-  /* macOS 原生浅色分层画布 */
+  /* Apple HIG 原生浅色三层白灰层次 */
   --bg-root: #f5f5f7;
-  --bg-ambient-glow: rgba(0, 113, 227, 0.05);
-  --bg-header: rgba(255, 255, 255, 0.88);
-  --bg-footer: #eceef2;
+  --bg-ambient-glow: transparent;
+  --bg-header: rgba(255, 255, 255, 0.92);
+  --bg-footer: rgba(255, 255, 255, 0.94);
   --bg-card: #ffffff;
-  --bg-card-elevated: #f5f6f8;
+  --bg-card-elevated: #fafafc;
   --bg-input: #ffffff;
-  --bg-code: #f7f8fa;
+  --bg-code: #f5f5f7;
   --bg-tooltip: rgba(29, 29, 31, 0.94);
 
-  /* 清晰分割线与克制浅色阴影 */
-  --border-hairline: rgba(15, 23, 42, 0.09);
-  --border-strong: rgba(15, 23, 42, 0.16);
-  --border-hover: rgba(15, 23, 42, 0.24);
-  --shadow-card:
-    0 1px 2px rgba(15, 23, 42, 0.05),
-    0 4px 12px rgba(15, 23, 42, 0.035);
-  --shadow-badge: 0 2px 8px rgba(0, 113, 227, 0.14);
-  --shadow-modal: 0 20px 52px rgba(15, 23, 42, 0.2);
-  --shadow-tooltip: 0 8px 20px rgba(15, 23, 42, 0.18);
-  --modal-backdrop: rgba(15, 23, 42, 0.34);
+  /* 极克制分割线与弥散浅影 */
+  --border-hairline: rgba(0, 0, 0, 0.08);
+  --border-card: rgba(0, 0, 0, 0.06);
+  --border-strong: rgba(0, 0, 0, 0.13);
+  --border-hover: rgba(0, 0, 0, 0.22);
+  --shadow-card: 0 2px 10px rgba(0, 0, 0, 0.04);
+  --shadow-badge: 0 2px 6px rgba(0, 122, 255, 0.1);
+  --shadow-modal: 0 20px 52px rgba(0, 0, 0, 0.16);
+  --shadow-tooltip: 0 8px 20px rgba(0, 0, 0, 0.16);
+  --modal-backdrop: rgba(0, 0, 0, 0.28);
 
-  /* 高对比度浅色文本 */
-  --text-strong: #111827;
+  /* 高对比度苹果炭黑文本层级 */
+  --text-strong: #1d1d1f;
   --text-main: #1d1d1f;
   --text-secondary: #424245;
   --text-muted: #6e6e73;
-  --text-subtle: #76767c;
+  --text-subtle: #86868b;
   --text-placeholder: #8e8e93;
-  --text-code: #334155;
-  --text-tooltip: #f8fafc;
+  --text-code: #3a3a3c;
+  --text-tooltip: #ffffff;
 
-  /* 苹果浅色系统蓝 */
-  --apple-blue: #0071e3;
-  --apple-blue-hover: #0077ed;
-  --apple-blue-soft-bg: rgba(0, 113, 227, 0.09);
-  --apple-blue-soft-border: rgba(0, 113, 227, 0.28);
-  --text-blue: #0066cc;
-  --text-blue-strong: #005bb5;
-  --text-blue-tag: #005bb5;
-  --btn-hero-bg: linear-gradient(180deg, #1683f5 0%, #0066d6 100%);
-  --btn-hero-hover: linear-gradient(180deg, #278ff8 0%, #0071e3 100%);
+  /* Apple Blue 实心主视觉焦点 */
+  --apple-blue: #007aff;
+  --apple-blue-hover: #0066d6;
+  --apple-blue-active: #0055b3;
+  --apple-blue-soft-bg: rgba(0, 122, 255, 0.08);
+  --apple-blue-soft-border: rgba(0, 122, 255, 0.24);
+  --text-blue: #007aff;
+  --text-blue-strong: #0066d6;
+  --text-blue-tag: #0066cc;
+  --btn-hero-bg: #007aff;
+  --btn-hero-hover: #0066d6;
+  --btn-hero-active: #0055b3;
+  --btn-hero-border: rgba(0, 102, 214, 0.22);
   --btn-hero-shadow:
-    0 4px 14px rgba(0, 113, 227, 0.25),
-    0 1px 0 rgba(255, 255, 255, 0.22) inset;
+    0 2px 10px rgba(0, 122, 255, 0.28),
+    0 1px 2px rgba(0, 122, 255, 0.14);
 
-  /* 浅色高对比语义色（极浅底 + 深色清晰文字） */
-  --green: #248a3d;
-  --text-green: #1c7c34;
-  --status-green-bg: rgba(36, 138, 61, 0.09);
-  --status-green-border: rgba(36, 138, 61, 0.3);
-  --status-green-text: #16652c;
-  --status-green-card-text: #155c28;
-  --status-green-pill: #187932;
+  /* 浅色语义色（克制高对比，杜绝满屏脏绿） */
+  --green: #34c759;
+  --text-green: #248a3d;
+  --lamp-green-glow: 0 0 0 2.5px rgba(52, 199, 89, 0.16);
+  --status-green-bg: #f3fbf5;
+  --status-green-border: rgba(52, 199, 89, 0.26);
+  --status-green-text: #1c6b31;
+  --status-green-card-text: #1d1d1f;
+  --status-green-pill: #248a3d;
+
+  /* 五项检测卡片（干净纯白/极浅灰底 + 极细灰框 + 苹果炭黑文字 + #86868B 耗时） */
+  --light-card-bg: #fafafc;
+  --light-card-border: rgba(0, 0, 0, 0.07);
+  --light-card-green-bg: #fafafc;
+  --light-card-green-border: rgba(0, 0, 0, 0.07);
+  --light-card-meta-color: #86868b;
+  --light-pass-label-color: #248a3d;
+
+  /* 下拉选择器（纯白背景 + 精细浅灰描边 + 苹果中灰自定义箭头 + 苹果蓝聚焦环） */
+  --select-bg: #ffffff;
+  --select-border: rgba(0, 0, 0, 0.12);
+  --select-border-hover: rgba(0, 0, 0, 0.22);
+  --select-focus-ring: rgba(0, 122, 255, 0.18);
+  --select-chevron: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 24 24' fill='none' stroke='%236e6e73' stroke-width='2.2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpolyline points='6 9 12 15 18 9'/%3E%3C/svg%3E");
+
+  /* 顶部工具栏去杂色噪音：统一中性白/极浅灰质感 + 克制微语义 */
+  --header-btn-bg: #ffffff;
+  --header-btn-hover: #f5f5f7;
+  --header-btn-border: rgba(0, 0, 0, 0.09);
+  --header-btn-text: #1d1d1f;
+  --header-btn-shadow: 0 1px 2px rgba(0, 0, 0, 0.03);
+  --header-ghost-bg: #ffffff;
+  --header-ghost-hover: #f5f5f7;
+  --header-ghost-border: rgba(0, 0, 0, 0.09);
+  --header-ghost-text: #1d1d1f;
+  --safe-pill-on-bg: #f6fcf8;
+  --safe-pill-on-border: rgba(0, 0, 0, 0.08);
+  --safe-pill-on-text: #1d1d1f;
+  --safe-pill-on-dot: #34c759;
+  --license-pill-bg: #f5f5f7;
+  --license-pill-border: rgba(0, 0, 0, 0.08);
+  --license-pill-text: #424245;
+  --license-pill-link: #007aff;
+  --purify-btn-bg: #ffffff;
+  --purify-btn-hover: #fff9ee;
+  --purify-btn-border: rgba(217, 119, 6, 0.28);
+  --purify-btn-text: #b45309;
+  --repair-btn-bg: #ffffff;
+  --repair-btn-hover: #f2f8ff;
+  --repair-btn-border: rgba(0, 122, 255, 0.24);
+  --repair-btn-text: #0066cc;
+  --repair-btn-hover-text: #0055b3;
 
   --amber: #d97706;
   --text-amber: #b45309;
-  --status-yellow-bg: rgba(217, 119, 6, 0.09);
-  --status-yellow-card-bg: rgba(245, 158, 11, 0.07);
-  --status-yellow-border: rgba(217, 119, 6, 0.34);
+  --status-yellow-bg: #fffaf0;
+  --status-yellow-card-bg: #fffaf0;
+  --status-yellow-border: rgba(217, 119, 6, 0.28);
   --status-yellow-text: #92400e;
   --status-yellow-subtext: #78350f;
 
-  --sky: #0284c7;
-  --text-sky: #0369a1;
-  --sky-bg: rgba(2, 132, 199, 0.08);
-  --sky-bg-hover: rgba(2, 132, 199, 0.15);
-  --sky-border: rgba(2, 132, 199, 0.3);
-  --sky-text: #0369a1;
-  --sky-text-strong: #075985;
+  --sky: #007aff;
+  --text-sky: #0066cc;
+  --sky-bg: rgba(0, 122, 255, 0.07);
+  --sky-bg-hover: rgba(0, 122, 255, 0.13);
+  --sky-border: rgba(0, 122, 255, 0.24);
+  --sky-text: #0066cc;
+  --sky-text-strong: #0055b3;
 
-  --red: #d70015;
-  --text-red: #c81922;
-  --status-red-bg: rgba(215, 0, 21, 0.07);
-  --status-red-card-bg: rgba(215, 0, 21, 0.05);
-  --status-red-banner-bg: linear-gradient(
-    90deg,
-    rgba(215, 0, 21, 0.1),
-    rgba(215, 0, 21, 0.04)
-  );
-  --status-red-border: rgba(215, 0, 21, 0.3);
-  --status-red-text: #b41620;
+  --red: #ff3b30;
+  --text-red: #d70015;
+  --status-red-bg: #fff2f2;
+  --status-red-card-bg: #fff2f2;
+  --status-red-banner-bg: linear-gradient(90deg, #fff2f2, #fff7f7);
+  --status-red-border: rgba(255, 59, 48, 0.28);
+  --status-red-text: #d70015;
   --status-red-strong: #c81922;
   --status-red-desc: #7f1d1d;
 
   /* 浅色按钮与微表面 */
-  --bg-btn-secondary: #eceef2;
-  --bg-btn-secondary-hover: #e1e4ea;
-  --surface-ghost: rgba(15, 23, 42, 0.035);
-  --surface-ghost-hover: rgba(15, 23, 42, 0.08);
-  --surface-subtle: rgba(15, 23, 42, 0.06);
-  --surface-subtle-hover: rgba(15, 23, 42, 0.11);
-  --lamp-pending: #a1a8b5;
-  --dot-gray: #8e96a4;
+  --bg-btn-secondary: #ffffff;
+  --bg-btn-secondary-hover: #f5f5f7;
+  --surface-ghost: rgba(0, 0, 0, 0.03);
+  --surface-ghost-hover: rgba(0, 0, 0, 0.06);
+  --surface-subtle: rgba(0, 0, 0, 0.05);
+  --surface-subtle-hover: rgba(0, 0, 0, 0.09);
+  --lamp-pending: #c7c7cc;
+  --dot-gray: #8e8e93;
 }
 
 * {
@@ -225,6 +315,20 @@ body,
   overflow: hidden;
   user-select: none;
   -webkit-font-smoothing: antialiased;
+}
+
+/* 彻底隔离所有交互控件与拖拽区，防止 macOS 连点/双击误触发系统窗口缩放或最小化 */
+button,
+select,
+input,
+textarea,
+a,
+label,
+[role="button"],
+.safe-mode-pill,
+.license-user-pill {
+  -webkit-app-region: no-drag;
+  app-region: no-drag;
 }
 
 .tabular-nums {
@@ -269,18 +373,21 @@ body,
 }
 
 /* ============================================================================
-   1. 顶部工具栏（右侧双排精对齐）
+   1. 顶部工具栏（右侧双排精对齐；强制 no-drag 隔离防双击缩放）
    ============================================================================ */
 .header-bar {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 16px;
-  padding: 14px 20px;
+  padding: 12px 20px;
   background: var(--bg-header);
-  backdrop-filter: blur(12px);
+  backdrop-filter: saturate(180%) blur(16px);
+  -webkit-backdrop-filter: saturate(180%) blur(16px);
   border-bottom: 1px solid var(--border-hairline);
   flex-shrink: 0;
+  -webkit-app-region: no-drag;
+  app-region: no-drag;
 }
 
 .brand-area {
@@ -356,25 +463,41 @@ body,
 
 .proxy-select {
   height: 30px;
-  background: var(--bg-card-elevated);
+  appearance: none;
+  -webkit-appearance: none;
+  -moz-appearance: none;
+  background-color: var(--select-bg);
+  background-image: var(--select-chevron);
+  background-repeat: no-repeat;
+  background-position: right 9px center;
+  background-size: 12px 12px;
   color: var(--text-main);
-  border: 1px solid var(--border-hairline);
+  border: 1px solid var(--select-border);
   border-radius: var(--radius-btn);
-  padding: 0 10px;
+  padding: 0 28px 0 10px;
   font-size: 12.5px;
+  font-weight: 500;
   min-width: 175px;
-  max-width: 248px;
+  max-width: 244px;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
   outline: none;
   cursor: pointer;
-  transition: border-color 0.15s ease;
+  box-shadow: var(--header-btn-shadow);
+  transition:
+    border-color 0.15s ease,
+    box-shadow 0.15s ease,
+    background-color 0.15s ease;
 }
 
-.proxy-select:hover:not(:disabled),
+.proxy-select:hover:not(:disabled) {
+  border-color: var(--select-border-hover);
+}
+
 .proxy-select:focus {
   border-color: var(--apple-blue);
+  box-shadow: 0 0 0 3px var(--select-focus-ring);
 }
 
 .safe-mode-pill {
@@ -386,9 +509,10 @@ body,
   padding: 0 12px;
   border-radius: 999px;
   font-size: 12px;
-  font-weight: 600;
+  font-weight: 550;
   cursor: pointer;
   border: 1px solid transparent;
+  box-shadow: var(--header-btn-shadow);
   transition: all 0.15s ease;
   white-space: nowrap;
   flex-shrink: 0;
@@ -399,15 +523,20 @@ body,
 }
 
 .safe-mode-pill.on {
-  background: var(--status-green-bg);
-  color: var(--status-green-pill);
-  border-color: var(--status-green-border);
+  background: var(--safe-pill-on-bg);
+  color: var(--safe-pill-on-text);
+  border-color: var(--safe-pill-on-border);
+}
+
+.safe-mode-pill.on .pill-dot {
+  background: var(--safe-pill-on-dot);
+  box-shadow: var(--lamp-green-glow);
 }
 
 .safe-mode-pill.off {
-  background: var(--surface-ghost);
+  background: var(--header-ghost-bg);
   color: var(--text-muted);
-  border-color: var(--border-hairline);
+  border-color: var(--header-ghost-border);
 }
 
 .pill-dot {
@@ -415,12 +544,17 @@ body,
   height: 7px;
   border-radius: 50%;
   background: currentColor;
+  flex-shrink: 0;
 }
 
 .nav-icon-btns {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 6px;
+}
+
+.theme-toggle-icon {
+  color: var(--text-muted);
 }
 
 /* ============================================================================
@@ -429,10 +563,11 @@ body,
 .main-scroll {
   flex: 1;
   overflow-y: auto;
-  padding: 16px 20px;
+  scroll-behavior: smooth;
+  padding: 14px 20px 16px;
   display: flex;
   flex-direction: column;
-  gap: 16px;
+  gap: 14px;
 }
 
 /* 熔断锁定红条 */
@@ -489,9 +624,9 @@ body,
 /* 主卡片容器 */
 .panel-card {
   background: var(--bg-card);
-  border: 1px solid var(--border-hairline);
+  border: 1px solid var(--border-card);
   border-radius: var(--radius-card);
-  padding: 18px 20px;
+  padding: 16px 18px;
   box-shadow: var(--shadow-card);
 }
 
@@ -500,7 +635,7 @@ body,
   align-items: flex-start;
   justify-content: space-between;
   gap: 16px;
-  margin-bottom: 16px;
+  margin-bottom: 14px;
 }
 
 .panel-head > div:first-child {
@@ -553,21 +688,22 @@ body,
 }
 
 .light-card {
-  background: var(--bg-card-elevated);
-  border: 1px solid var(--border-hairline);
+  background: var(--light-card-bg);
+  border: 1px solid var(--light-card-border);
   border-radius: var(--radius-sub);
   padding: 12px 13px;
   display: flex;
   flex-direction: column;
-  gap: 8px;
-  min-height: 112px;
+  gap: 7px;
+  min-height: 108px;
   transition:
     border-color 0.2s ease,
     background-color 0.2s ease;
 }
 
 .light-card.status-green {
-  border-color: var(--status-green-border);
+  background: var(--light-card-green-bg);
+  border-color: var(--light-card-green-border);
 }
 
 .light-card.status-yellow {
@@ -629,7 +765,7 @@ body,
 
 .lamp-orb.green {
   background: var(--green);
-  box-shadow: 0 0 8px rgba(48, 209, 88, 0.55);
+  box-shadow: var(--lamp-green-glow);
 }
 
 .lamp-orb.yellow {
@@ -704,7 +840,26 @@ body,
   align-items: center;
   gap: 5px;
   font-size: 11px;
-  color: var(--text-subtle);
+  color: var(--light-card-meta-color);
+}
+
+.light-status-label.status-meta-green {
+  color: var(--light-pass-label-color);
+  font-weight: 500;
+}
+
+.light-status-label.status-meta-yellow {
+  color: var(--status-yellow-text);
+  font-weight: 500;
+}
+
+.light-status-label.status-meta-red {
+  color: var(--status-red-text);
+  font-weight: 500;
+}
+
+.light-latency {
+  color: var(--light-card-meta-color);
 }
 
 .issues-stack {
@@ -802,38 +957,35 @@ body,
 }
 
 /* ============================================================================
-   4. 底部左右严格等高双卡片 + Brave 缺失内联引导 + CLI 拖拽/历史目录
+   4. 底部左右紧凑双卡片 + Brave 缺失内联引导 + CLI 拖拽/历史目录
    ============================================================================ */
 .launch-grid {
   display: grid;
-  grid-template-columns: 1.25fr 1fr;
-  gap: 16px;
+  grid-template-columns: 1.22fr 1fr;
+  gap: 14px;
   align-items: stretch;
-  flex: 1;
+  flex-shrink: 0;
 }
 
 .launch-primary-card {
   display: flex;
   flex-direction: column;
-  justify-content: space-between;
-  gap: 14px;
-  height: 100%;
+  justify-content: flex-start;
+  gap: 12px;
 }
 
 .launch-tools-card {
   display: flex;
   flex-direction: column;
-  justify-content: space-between;
-  gap: 14px;
-  height: 100%;
+  justify-content: flex-start;
+  gap: 12px;
 }
 
 .tools-body {
   display: flex;
   flex-direction: column;
-  justify-content: space-between;
-  gap: 14px;
-  flex: 1;
+  justify-content: flex-start;
+  gap: 12px;
 }
 
 .card-title-row {
@@ -855,23 +1007,39 @@ body,
 
 .env-select {
   height: 28px;
-  background: var(--bg-card-elevated);
+  appearance: none;
+  -webkit-appearance: none;
+  -moz-appearance: none;
+  background-color: var(--select-bg);
+  background-image: var(--select-chevron);
+  background-repeat: no-repeat;
+  background-position: right 8px center;
+  background-size: 11px 11px;
   color: var(--text-main);
-  border: 1px solid var(--border-hairline);
+  border: 1px solid var(--select-border);
   border-radius: var(--radius-btn);
-  padding: 0 8px;
+  padding: 0 26px 0 9px;
   font-size: 12px;
-  min-width: 112px;
-  max-width: 160px;
+  font-weight: 500;
+  min-width: 108px;
+  max-width: 158px;
   outline: none;
   cursor: pointer;
   flex-shrink: 0;
-  transition: border-color 0.15s ease;
+  box-shadow: var(--header-btn-shadow);
+  transition:
+    border-color 0.15s ease,
+    box-shadow 0.15s ease,
+    background-color 0.15s ease;
 }
 
-.env-select:hover:not(:disabled),
+.env-select:hover:not(:disabled) {
+  border-color: var(--select-border-hover);
+}
+
 .env-select:focus {
   border-color: var(--apple-blue);
+  box-shadow: 0 0 0 3px var(--select-focus-ring);
 }
 
 .env-select:disabled {
@@ -913,13 +1081,13 @@ body,
   gap: 8px;
 }
 
-/* 视觉主角主按钮（46px） */
-.btn-hero {
+/* 视觉主角主按钮（46px；采用双类选择器确保绝不被基础 .btn 规则覆盖） */
+.btn.btn-hero {
   width: 100%;
   height: 46px;
   padding: 0 18px;
   font-size: 14.5px;
-  font-weight: 700;
+  font-weight: 650;
   border-radius: 11px;
   display: inline-flex;
   align-items: center;
@@ -928,19 +1096,24 @@ body,
   letter-spacing: 0.2px;
 }
 
-.btn-apple-accent {
+.btn.btn-apple-accent {
   background: var(--btn-hero-bg);
   color: #ffffff;
-  border: 1px solid rgba(255, 255, 255, 0.16);
+  border: 1px solid var(--btn-hero-border);
   box-shadow: var(--btn-hero-shadow);
 }
 
-.btn-apple-accent:hover:not(:disabled) {
+.btn.btn-apple-accent:hover:not(:disabled) {
   background: var(--btn-hero-hover);
   transform: translateY(-0.5px);
 }
 
-.btn-purify-hero {
+.btn.btn-apple-accent:active:not(:disabled) {
+  background: var(--btn-hero-active);
+  transform: translateY(0);
+}
+
+.btn.btn-purify-hero {
   background: linear-gradient(180deg, #f59e0b 0%, #d97706 100%);
   color: #111318;
   border: 1px solid rgba(255, 255, 255, 0.24);
@@ -949,19 +1122,19 @@ body,
     0 1px 0 rgba(255, 255, 255, 0.3) inset;
 }
 
-.btn-purify-hero:hover:not(:disabled) {
+.btn.btn-purify-hero:hover:not(:disabled) {
   background: linear-gradient(180deg, #fbbf24 0%, #e5850b 100%);
   transform: translateY(-0.5px);
 }
 
-.btn-stop-browser {
+.btn.btn-stop-browser {
   background: linear-gradient(180deg, #ff453a 0%, #d62d24 100%);
   color: #ffffff;
   border: 1px solid rgba(255, 255, 255, 0.16);
   box-shadow: 0 6px 16px rgba(255, 69, 58, 0.26);
 }
 
-.btn-stop-browser:hover:not(:disabled) {
+.btn.btn-stop-browser:hover:not(:disabled) {
   filter: brightness(1.06);
 }
 
@@ -1072,7 +1245,11 @@ body,
 
 .cli-input-wrap .form-input {
   width: 100%;
-  padding-right: 30px;
+  padding-right: 10px;
+}
+
+.cli-input-wrap.has-history .form-input {
+  padding-right: 28px;
 }
 
 .cli-history-toggle {
@@ -1196,10 +1373,10 @@ body,
 }
 
 .tool-action-btn {
-  width: 102px;
-  min-width: 102px;
+  width: 90px;
+  min-width: 90px;
   height: 30px;
-  padding: 0 10px;
+  padding: 0 9px;
   white-space: nowrap;
   flex-shrink: 0;
   display: inline-flex;
@@ -1385,37 +1562,41 @@ body,
 }
 
 .btn-secondary {
-  background: var(--bg-btn-secondary);
-  border-color: var(--border-hairline);
-  color: var(--text-main);
+  background: var(--header-btn-bg);
+  border-color: var(--header-btn-border);
+  color: var(--header-btn-text);
+  box-shadow: var(--header-btn-shadow);
 }
 
 .btn-secondary:hover:not(:disabled) {
-  background: var(--bg-btn-secondary-hover);
+  background: var(--header-btn-hover);
   border-color: var(--border-strong);
 }
 
 .btn-ghost {
-  background: var(--surface-ghost);
-  border-color: var(--border-hairline);
-  color: var(--text-secondary);
+  background: var(--header-ghost-bg);
+  border-color: var(--header-ghost-border);
+  color: var(--header-ghost-text);
+  box-shadow: var(--header-btn-shadow);
 }
 
 .btn-ghost:hover:not(:disabled) {
-  background: var(--surface-ghost-hover);
+  background: var(--header-ghost-hover);
+  border-color: var(--border-strong);
   color: var(--text-strong);
 }
 
-/* 语义微着色 1：右上角「一键净化环境」（柔和琥珀金） */
+/* 语义微着色 1：右上角「一键净化环境」（深色柔琥珀 / 浅色克制白底暖橙描边） */
 .btn-purify {
-  background: var(--status-yellow-bg);
-  border-color: var(--status-yellow-border);
-  color: var(--text-amber);
-  font-weight: 600;
+  background: var(--purify-btn-bg);
+  border-color: var(--purify-btn-border);
+  color: var(--purify-btn-text);
+  font-weight: 550;
+  box-shadow: var(--header-btn-shadow);
 }
 
 .btn-purify:hover:not(:disabled) {
-  filter: brightness(1.06);
+  background: var(--purify-btn-hover);
 }
 
 .btn-purify-attention {
@@ -1424,17 +1605,18 @@ body,
     0 0 12px rgba(245, 158, 11, 0.22);
 }
 
-/* 语义微着色 2：中部「一键修复断网」（柔和天青蓝 + 失败红灯自动高亮呼吸） */
+/* 语义微着色 2：中部「一键修复断网」（深色天青蓝 / 浅色克制白底浅蓝描边） */
 .btn-repair {
-  background: var(--sky-bg);
-  border-color: var(--sky-border);
-  color: var(--sky-text);
-  font-weight: 600;
+  background: var(--repair-btn-bg);
+  border-color: var(--repair-btn-border);
+  color: var(--repair-btn-text);
+  font-weight: 550;
+  box-shadow: var(--header-btn-shadow);
 }
 
 .btn-repair:hover:not(:disabled) {
-  background: var(--sky-bg-hover);
-  color: var(--sky-text-strong);
+  background: var(--repair-btn-hover);
+  color: var(--repair-btn-hover-text);
 }
 
 .btn-repair-urgent {
@@ -1561,8 +1743,29 @@ body,
   font-weight: 500;
   line-height: 1.35;
   white-space: nowrap;
+  max-width: 360px;
+  overflow: hidden;
+  text-overflow: ellipsis;
   box-shadow: var(--shadow-tooltip);
   pointer-events: none;
+}
+
+.tooltip-anchor.light-card-tip[data-tooltip]:hover::after {
+  white-space: normal;
+  width: max-content;
+  max-width: 280px;
+  word-break: break-word;
+  overflow: visible;
+}
+
+.tooltip-anchor.tooltip-align-left[data-tooltip]:hover::after {
+  right: auto;
+  left: 0;
+}
+
+.tooltip-anchor.tooltip-align-right[data-tooltip]:hover::after {
+  left: auto;
+  right: 0;
 }
 
 /* ============================================================================
@@ -2410,11 +2613,11 @@ body,
   align-items: center;
   gap: 6px;
   padding: 0 11px;
-  background: var(--apple-blue-soft-bg);
-  border: 1px solid var(--apple-blue-soft-border);
+  background: var(--license-pill-bg);
+  border: 1px solid var(--license-pill-border);
   border-radius: 999px;
   font-size: 12px;
-  color: var(--text-blue-strong);
+  color: var(--license-pill-text);
   white-space: nowrap;
   flex-shrink: 0;
 }
@@ -2422,7 +2625,7 @@ body,
 .license-switch-link {
   background: none;
   border: none;
-  color: var(--text-blue);
+  color: var(--license-pill-link);
   font-size: 11px;
   cursor: pointer;
   text-decoration: underline;

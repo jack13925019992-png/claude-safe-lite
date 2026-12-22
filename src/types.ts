@@ -202,6 +202,7 @@ export interface BraveDetectionStatus {
 
 export interface AppFullStateResponse {
   appVersion: string;
+  platform?: string;
   license: LicenseStatusView;
   proxies: ProxyView[];
   activeProxyId: string | null;

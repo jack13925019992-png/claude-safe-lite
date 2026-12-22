@@ -91,3 +91,32 @@
 - **事故现场**：用户在检测全绿后于主界面切换浅/深色或保存设置（调用同步 `#[tauri::command] pub fn update_settings`）瞬间客户端直接 `Abort trap: 6 (SIGABRT)` 闪退并弹出系统崩溃框。
 - **根因**：Tauri 同步命令执行在 WebKit/OS 主线程（`com.apple.main-thread`），该线程**未进入 Tokio Reactor 上下文**；`update_settings` 内部同步调用 `watchdog.start_monitoring()` → 其内部裸调 `tokio::spawn(...)` 立刻触发 `there is no reactor running` panic；又因 `Cargo.toml` 启用 `panic = "abort"`，panic 直接升级为 `SIGABRT` 崩溃。
 - **铁律**：所有可能从同步命令或非 Tokio 线程调用的后台协程派发（`Watchdog::start_monitoring`、`BrowserLauncher::launch_isolated_detailed` 等），**严禁裸写 `tokio::spawn`**，必须统一改为 `if let Ok(h) = tokio::runtime::Handle::try_current() { h.spawn(fut); } else { tauri::async_runtime::spawn(fut); }`；并且 `update_settings` 仅在安全模式开关或巡检周期真实变更时才调整 Watchdog，切换主题零打扰后台巡检。
+
+---
+
+## 五、UI 视觉精修与窗口稳定性工程铁律（2026-12-22）
+
+### 1. macOS 拖拽区必须彻底隔离交互按钮，防连点/双击触发窗口缩放与跳出
+- **事故与根因**：顶部工具栏若未与拖拽区严格隔离，或高频点击「外观切换」按钮时无防连点队列、在后端无条件触发 `refresh_tray_visual` 与 `WindowEvent::ThemeChanged` 反向事件回流，极易引起 macOS 标题栏双击缩放/最小化、窗口短暂失焦跳动或 `systemIsDark` 被污染。
+- **铁律**：
+  1. 全局所有可交互控件（`button`、`select`、`input`、`textarea`、`a`、`label`、`[role="button"]`、顶部状态胶囊）与 `.header-bar` 必须强制声明 `-webkit-app-region: no-drag; app-region: no-drag;`，并对顶栏与高频切换按钮拦截 `onDoubleClick` 阻止冒泡；
+  2. 纯外观主题切换必须走后端零副作用短路径：只调用 `window.set_theme` 与 `window.set_background_color`，**严禁**销毁/重建/隐藏/最小化/改尺寸，**严禁**触碰 `Watchdog`、托盘图标或重跑代理检测；
+  3. `WindowEvent::ThemeChanged` 仅在当前配置为 `ThemeMode::System` 时才向外派发系统外观变更事件，防止手动锁定浅/深色时反向污染前端 `systemIsDark`；
+  4. **严禁**对主窗口绑定任何 `Focused(false)` / `blur` 自动隐藏逻辑，窗口仅在用户主动点关闭或托盘切换时才隐藏。
+
+### 2. 浅色模式必须严格遵循 Apple HIG，禁止粗暴反色、CSS 级联覆盖与原生 `<select>` 裸奔
+- **事故与根因**：
+  1. `.btn` 基础样式定义在 `.btn-hero` / `.btn-apple-accent` 之后且同为单类选择器 `(0,1,0)`，导致浅色下主 CTA 按钮被无情覆盖为浅灰底黑字（酷似禁用态）；
+  2. 五项检测通过卡片使用灰底+粗绿框+暗绿字，顶部堆砌红橙蓝绿灰高饱和胶囊，严重违背苹果克制层次；
+  3. `<select>` 未声明 `appearance: none; -webkit-appearance: none;`，在 macOS WKWebView 中直接裸奔丑陋的系统灰白渐变立体框。
+- **铁律**：
+  1. 浅色模式采用独立 Apple HIG 三层白灰语义 Token（画布 `#F5F5F7`、顶/底栏 `#FFFFFF` 毛玻璃 + `1px solid rgba(0,0,0,0.08)`、卡片 `#FFFFFF` + `1px solid rgba(0,0,0,0.06)` + `0 2px 10px rgba(0,0,0,0.04)`），严禁改动深色模式已有视觉 Token；
+  2. 主 CTA 按钮必须采用高特异性 `.btn.btn-hero` / `.btn.btn-apple-accent`，浅色模式下保持纯正 Apple Blue `#007AFF` 白字实心视觉重心（hover `#0066D6` / active `#0055B3`）；
+  3. 浅色五项检测通过卡片统一干净 `#FAFAFC` 底 + `1px solid rgba(0,0,0,0.07)` 边框 + `#34C759` 翠绿圆点 + `#1D1D1F` 炭黑主字 + `#86868B` 耗时次字，异常态才用柔和浅红 `#FFF2F2`；
+  4. 全部 `<select>` 必须移除原生外观并配备纯白/主题背景、精细描边、自定义 SVG 箭头与苹果蓝聚焦环；
+  5. 跨平台路径文案必须基于后端下发的真实运行平台 `platform` 动态渲染，严禁在 Windows 下硬编码穿帮显示 `/Applications/Claude.app`。
+
+### 3. 窗口高度必须按当前显示器可用工作区自适应封顶，且杜绝卡片内死空白
+- **铁律**：
+  1. 启动展示主窗口前，必须读取当前显示器的 `work_area()` 逻辑高度，通过 `compute_constrained_window_size` 将窗口初始高度严格封顶在可用工作区高度的 **82%~85%**（默认 `700px`，上限比例 `0.84`），并同步收敛 `min_size` 确保 `min_height <= height`，绝不顶出 MacBook 或高缩放 Windows 屏幕边缘；
+  2. 主内容区启用平滑纵向滚动，底部双卡片严禁使用 `flex: 1` + `justify-content: space-between` 硬拉出大片空白洞，无历史目录时完全折叠不占位。

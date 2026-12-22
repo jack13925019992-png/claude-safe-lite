@@ -553,3 +553,140 @@ fn case7_watchdog_start_monitoring_from_non_tokio_main_thread_never_panics() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn case8_window_size_constrained_to_work_area_across_screens() {
+    use claude_safe_lite_lib::{
+        compute_constrained_window_size, WINDOW_DEFAULT_HEIGHT, WINDOW_DEFAULT_WIDTH,
+        WINDOW_MAX_HEIGHT_WORKAREA_RATIO,
+    };
+
+    // 覆盖 5 类典型双端屏幕可用工作区（逻辑像素）：
+    // 1. 4K 外接屏 / 27寸 5K 缩放（2048x1100）
+    // 2. 14"/15" MacBook Pro（1512x900）
+    // 3. 13" MacBook Air（1440x820）
+    // 4. Windows 1080p 150% 缩放（1280x680）
+    // 5. 超矮副屏 / 720p 场景（1100x600）
+    let cases = [
+        ("4K/5K 大屏", 2048.0, 1100.0),
+        ("14寸 MacBook", 1512.0, 900.0),
+        ("13寸 MacBook Air", 1440.0, 820.0),
+        ("Win 1080p 150%", 1280.0, 680.0),
+        ("超矮屏 720p", 1100.0, 600.0),
+    ];
+
+    for (label, work_w, work_h) in cases {
+        let sz = compute_constrained_window_size(work_w, work_h);
+        let max_allowed_h = (work_h * WINDOW_MAX_HEIGHT_WORKAREA_RATIO).floor();
+
+        assert!(
+            sz.height <= max_allowed_h && sz.height <= work_h * 0.85,
+            "[{}] 窗口高度 {} 超过屏幕可用高度 {} 的 85% 封顶线 (max={})",
+            label,
+            sz.height,
+            work_h,
+            max_allowed_h
+        );
+        assert!(
+            sz.height <= WINDOW_DEFAULT_HEIGHT,
+            "[{}] 窗口高度 {} 不得超出默认紧凑上限 {}",
+            label,
+            sz.height,
+            WINDOW_DEFAULT_HEIGHT
+        );
+        assert!(
+            sz.width <= WINDOW_DEFAULT_WIDTH && sz.width <= work_w,
+            "[{}] 窗口宽度 {} 非法",
+            label,
+            sz.width
+        );
+        assert!(
+            sz.min_height <= sz.height && sz.min_width <= sz.width,
+            "[{}] 最小尺寸 ({}x{}) 不得超过初始尺寸 ({}x{})",
+            label,
+            sz.min_width,
+            sz.min_height,
+            sz.width,
+            sz.height
+        );
+    }
+}
+
+#[test]
+fn case9_rapid_10x_theme_cycling_stable_and_zero_side_effects() {
+    let dir = temp_test_dir("case9_rapid_theme_10x");
+    let logger = Arc::new(Logger::new(&dir).unwrap());
+    let store = ProxyStore::load_or_init(dir.clone(), logger.clone()).unwrap();
+    let forwarder_mgr = ForwarderManager::new(logger.clone());
+    let checker = Checker::new(forwarder_mgr.clone(), logger.clone());
+    let browser_launcher = BrowserLauncher::new(logger.clone());
+    let watchdog = Watchdog::new(forwarder_mgr.clone(), browser_launcher, checker.clone(), logger);
+
+    let baseline_watchdog = watchdog.snapshot();
+    let baseline_forwarder = forwarder_mgr.snapshot();
+    assert!(checker.latest_report().is_none());
+
+    let cycle = [ThemeMode::System, ThemeMode::Light, ThemeMode::Dark];
+    let mut current = store.get_settings();
+    assert_eq!(current.theme_mode, ThemeMode::System);
+
+    // 连续 10 次外观切换：验证状态准确递增落盘且对代理/巡检/转发器零副作用
+    for step in 1..=10usize {
+        let next_mode = cycle[step % cycle.len()];
+        current = store
+            .update_settings(AppSettings {
+                theme_mode: next_mode,
+                ..current
+            })
+            .unwrap();
+        assert_eq!(current.theme_mode, next_mode);
+        assert_eq!(store.get_settings().theme_mode, next_mode);
+    }
+
+    // 10 次循环（0->1->2->0...->1）后最终停在 Light
+    assert_eq!(store.get_settings().theme_mode, ThemeMode::Light);
+    assert_eq!(watchdog.snapshot(), baseline_watchdog, "切换外观绝不可扰动 Watchdog");
+    assert_eq!(
+        forwarder_mgr.snapshot(),
+        baseline_forwarder,
+        "切换外观绝不可扰动本地转发器"
+    );
+    assert!(
+        checker.latest_report().is_none(),
+        "切换外观绝不可触发代理重新检测"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn case10_no_blur_hide_and_theme_api_safety_contract() {
+    // 静态安全红线校验：确保主窗口永不绑定失焦即隐藏，且 apply_window_theme 绝不隐藏/最小化/改尺寸
+    let lib_src = include_str!("../src/lib.rs");
+    assert!(
+        !lib_src.contains("WindowEvent::Focused"),
+        "严禁对主窗口绑定失焦(Focused/blur)自动隐藏逻辑"
+    );
+
+    let fn_start = lib_src
+        .find("pub fn apply_window_theme(")
+        .expect("应存在 apply_window_theme 函数");
+    let fn_tail = &lib_src[fn_start..];
+    let fn_end = fn_tail
+        .find("\n#[cfg_attr(")
+        .unwrap_or(fn_tail.len());
+    let theme_fn_body = &fn_tail[..fn_end];
+
+    for forbidden in [".hide(", ".minimize(", ".close(", ".destroy(", ".set_size("] {
+        assert!(
+            !theme_fn_body.contains(forbidden),
+            "apply_window_theme 严禁调用 {} 导致窗口跳走或尺寸漂移",
+            forbidden
+        );
+    }
+
+    assert!(
+        matches!(std::env::consts::OS, "macos" | "windows" | "linux"),
+        "后端应能稳定输出当前运行平台标识"
+    );
+}

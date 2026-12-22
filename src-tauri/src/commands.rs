@@ -60,6 +60,7 @@ pub struct CliDragDropPayload {
 #[serde(rename_all = "camelCase")]
 pub struct AppFullStateResponse {
     pub app_version: String,
+    pub platform: String,
     pub license: LicenseStatusView,
     pub proxies: Vec<ProxyView>,
     pub active_proxy_id: Option<String>,
@@ -216,6 +217,7 @@ pub fn get_app_state(app: AppHandle, ctx: State<'_, AppContext>) -> AppFullState
 
     AppFullStateResponse {
         app_version: env!("CARGO_PKG_VERSION").to_string(),
+        platform: std::env::consts::OS.to_string(),
         license,
         proxies,
         active_proxy_id,
@@ -366,14 +368,28 @@ pub fn update_settings(
         .update_settings(settings)
         .map_err(|e| map_store_err(e, &ctx))?;
 
-    // 实时同步原生窗口标题栏外观（macOS 交通灯标题栏 & Windows 原生标题栏）
-    if let Some(main_win) = app.get_webview_window("main") {
-        let _ = apply_window_theme(&main_win, saved.theme_mode);
-    }
-
-    // 仅在安全模式开关或巡检周期发生变更，或开启安全模式但尚未启动巡检时同步 Watchdog（切换主题等无关项零打扰）
+    let theme_changed = prev.theme_mode != saved.theme_mode;
     let watchdog_cfg_changed = prev.safe_mode_enabled != saved.safe_mode_enabled
         || prev.watchdog_interval_sec != saved.watchdog_interval_sec;
+    let only_theme_changed = theme_changed
+        && !watchdog_cfg_changed
+        && prev.auto_start_enabled == saved.auto_start_enabled
+        && prev.close_to_tray == saved.close_to_tray
+        && prev.custom_browser_path == saved.custom_browser_path;
+
+    // 仅在主题真实变化时同步原生标题栏外观（严禁隐藏/重建/改变窗口尺寸或触发失焦）
+    if theme_changed {
+        if let Some(main_win) = app.get_webview_window("main") {
+            let _ = apply_window_theme(&main_win, saved.theme_mode);
+        }
+    }
+
+    // 纯切换外观主题时零打扰后台 Watchdog 与系统托盘，杜绝触发任何重绘抖动、焦点丢失或多余检测
+    if only_theme_changed {
+        return Ok(saved);
+    }
+
+    // 仅在安全模式开关或巡检周期发生变更，或开启安全模式但尚未启动巡检时同步 Watchdog
     if saved.safe_mode_enabled {
         if watchdog_cfg_changed || !ctx.watchdog.snapshot().monitoring_active {
             if let ForwarderStateSnapshot::Running { port, .. } = ctx.forwarder_mgr.snapshot() {
