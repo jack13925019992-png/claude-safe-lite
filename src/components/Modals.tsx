@@ -1564,6 +1564,21 @@ export function NetworkRepairModal({
                       style={{ marginTop: 6, color: "#a7f3d0" }}
                     >
                       国内直连回测已通过 · 响应耗时 {result.probeLatencyMs}ms
+                      {result.forwarderPort
+                        ? ` · 本地转发 127.0.0.1:${result.forwarderPort}`
+                        : ""}
+                    </div>
+                  )}
+                  {result.portChangedWarning && (
+                    <div
+                      className="info-note-card"
+                      style={{
+                        marginTop: 8,
+                        borderColor: "rgba(245, 158, 11, 0.45)",
+                        color: "#fcd34d",
+                      }}
+                    >
+                      {result.portChangedWarning}
                     </div>
                   )}
                 </div>

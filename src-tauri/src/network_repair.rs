@@ -22,6 +22,8 @@ pub struct NetworkRepairResult {
     pub probe_latency_ms: Option<u64>,
     pub watchdog_paused: bool,
     pub cancelled_by_user: bool,
+    pub forwarder_port: Option<u16>,
+    pub port_changed_warning: Option<String>,
     pub headline: String,
     pub message: String,
     pub troubleshoot_steps: Vec<String>,
@@ -394,6 +396,8 @@ pub async fn execute_network_repair(
             probe_latency_ms,
             watchdog_paused,
             cancelled_by_user: true,
+            forwarder_port: None,
+            port_changed_warning: None,
             headline: "已取消系统授权，部分网络重置未完成".to_string(),
             message: if connectivity_ok {
                 "当前国内基础网络可访问，但若仍有其他代理软件未关闭，请重新点击「一键修复断网」并输入开机密码完成全部清理。".to_string()
@@ -424,6 +428,8 @@ pub async fn execute_network_repair(
             probe_latency_ms,
             watchdog_paused,
             cancelled_by_user: false,
+            forwarder_port: None,
+            port_changed_warning: None,
             headline: "网络已恢复正常！".to_string(),
             message: "网络已恢复正常！系统代理已重置，微信与国内网页现在可正常打开。（如需使用 Claude，随时点击下方启动按钮即可）".to_string(),
             troubleshoot_steps: Vec::new(),
@@ -442,6 +448,8 @@ pub async fn execute_network_repair(
             probe_latency_ms,
             watchdog_paused,
             cancelled_by_user: false,
+            forwarder_port: None,
+            port_changed_warning: None,
             headline: "系统代理已重置，但国内网络仍未连通".to_string(),
             message: "已关闭系统代理并刷新 DNS，但检测到本机直连国内网页依然不通，请按以下指引排查：".to_string(),
             troubleshoot_steps: vec![

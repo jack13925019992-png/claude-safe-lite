@@ -799,6 +799,8 @@ struct ManagedState {
     leases: HashMap<u64, LeaseOwner>,
     next_lease_id: u64,
     tripped_reason: Option<String>,
+    /// 记录最近一次成功绑定的本地端口，重启转发器时优先尝试原端口复用
+    last_bound_port: Option<u16>,
 }
 
 /// 持有本地转发器引用计数的 RAII 租约守卫（Drop 时自动释放引用，归零时自动关停释放端口）
@@ -891,6 +893,7 @@ impl ForwarderManager {
                 leases: HashMap::new(),
                 next_lease_id: 1,
                 tripped_reason: None,
+                last_bound_port: None,
             }),
             upstream_suspect_notify: Arc::new(Notify::new()),
             state_listener: Mutex::new(None),
@@ -992,7 +995,11 @@ impl ForwarderManager {
             }
         }
 
-        // 2. 启动新的本地回环转发器实例
+        // 2. 启动新的本地回环转发器实例（优先复用上次成功绑定的端口，其次默认 12223）
+        let preferred_port = {
+            let guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            guard.last_bound_port.unwrap_or(FORWARDER_PREFERRED_PORT)
+        };
         let weak_self = Arc::downgrade(self);
         let hook: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
             if let Some(mgr) = weak_self.upgrade() {
@@ -1002,13 +1009,24 @@ impl ForwarderManager {
 
         let new_core = RunningForwarderCore::spawn_with_preferred_port(
             upstream,
-            FORWARDER_PREFERRED_PORT,
+            preferred_port,
             self.options.clone(),
             self.logger.clone(),
             Some(self.upstream_suspect_notify.clone()),
             Some(hook),
         )
         .await?;
+
+        if new_core.port() != preferred_port {
+            self.logger.warn(
+                LogKind::App,
+                format!(
+                    "本地转发首选端口 127.0.0.1:{} 被占用，已平滑切换至 127.0.0.1:{}",
+                    preferred_port,
+                    new_core.port()
+                ),
+            );
+        }
 
         self.logger.info(
             LogKind::App,
@@ -1033,6 +1051,7 @@ impl ForwarderManager {
             }
             let id = guard.next_lease_id;
             guard.next_lease_id += 1;
+            guard.last_bound_port = Some(new_core.port());
             guard.active_core = Some(new_core.clone());
             guard.leases.insert(id, owner);
             id
@@ -1146,6 +1165,15 @@ impl ForwarderManager {
             .unwrap_or_else(|p| p.into_inner())
             .tripped_reason
             .is_some()
+    }
+
+    pub fn active_port(&self) -> Option<u16> {
+        self.state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .active_core
+            .as_ref()
+            .map(|c| c.port())
     }
 
     /// 应用退出时强制清理所有监听与活跃连接

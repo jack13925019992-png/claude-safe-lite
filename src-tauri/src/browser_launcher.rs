@@ -28,6 +28,10 @@ use crate::constants::{BRAVE_DOWNLOAD_WIN_ARM64, BRAVE_DOWNLOAD_WIN_X64};
 use crate::forwarder::ForwarderLease;
 use crate::human_errors::HumanizedError;
 use crate::logger::{LogKind, Logger};
+use crate::process_lock::{
+    atomic_write_file, try_focus_or_open_isolated_window, LockInspectOutcome, ProcessLockManager,
+    ProfileLockMetadata,
+};
 
 /// 浏览器类型标识（强制仅支持 Brave）
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -758,52 +762,9 @@ fn query_registry_default_path(
     }
 }
 
-/// 检查指定浏览器隔离配置目录是否正被活跃的 Chromium 浏览器进程锁定
+/// 检查指定浏览器隔离配置目录是否正被经双重身份核验存活的隔离进程锁定（防 PID 复用误判）
 pub fn is_profile_dir_locked(profile_dir: &Path) -> bool {
-    #[cfg(windows)]
-    {
-        use std::fs::OpenOptions;
-        use std::os::windows::fs::OpenOptionsExt;
-
-        let lockfile = profile_dir.join("lockfile");
-        if !lockfile.exists() {
-            return false;
-        }
-        // 尝试以独占无共享方式打开 lockfile：若返回 ERROR_SHARING_VIOLATION (32) 则说明浏览器正在运行占用它
-        match OpenOptions::new()
-            .read(true)
-            .write(true)
-            .share_mode(0)
-            .open(&lockfile)
-        {
-            Ok(_) => false,
-            Err(e) => {
-                e.raw_os_error() == Some(32) || e.kind() == std::io::ErrorKind::PermissionDenied
-            }
-        }
-    }
-
-    #[cfg(unix)]
-    {
-        // Chromium 在 macOS / Linux 下创建指向 `<hostname>-<pid>` 的符号链接 `SingletonLock`
-        let singleton_lock = profile_dir.join("SingletonLock");
-        if let Ok(target) = fs::read_link(&singleton_lock) {
-            let target_str = target.to_string_lossy();
-            if let Some((_, pid_str)) = target_str.rsplit_once('-') {
-                if let Ok(pid) = pid_str.trim().parse::<i32>() {
-                    if pid > 1 {
-                        let rc = unsafe { libc::kill(pid, 0) };
-                        if rc == 0
-                            || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
-                        {
-                            return true;
-                        }
-                    }
-                }
-            }
-        }
-        false
-    }
+    ProcessLockManager::has_verified_active_process(profile_dir, None)
 }
 
 /// 根据出口 IP 所在国家/地区二字码映射匹配的 IANA 时区标识符（未知地区默认返回 `"UTC"`）
@@ -855,10 +816,19 @@ pub fn map_country_to_iana_timezone(country_code: Option<&str>) -> &'static str 
 }
 
 /// 写入或合并 Brave 隔离沙盒 `Default/Preferences` 防泄露隐私策略：
-/// 1. 全局永久禁止地理位置权限 (`geolocation = 2`)，静默拒绝不弹窗；
-/// 2. 锁定 WebRTC 仅允许代理通道 (`disable_non_proxied_udp`)；
-/// 3. 关闭默认浏览器提示 (`check_default_browser = false`)。
+/// 1. 写入前强校验该 `userDataDir` 无存活隔离浏览器进程，防止被浏览器关闭时内存刷盘覆写或写坏 JSON；
+/// 2. 全局永久禁止地理位置权限 (`geolocation = 2`)，静默拒绝不弹窗；
+/// 3. 锁定 WebRTC 仅允许代理通道 (`disable_non_proxied_udp`)；
+/// 4. 对齐接受语言 (`en-US,en`) 并关闭默认浏览器提示 (`check_default_browser = false`)；
+/// 5. 使用临时文件 + `sync_all()` + 原子重命名替换写入。
 pub fn ensure_brave_privacy_preferences(profile_dir: &Path) -> Result<(), String> {
+    if ProcessLockManager::has_verified_active_process(profile_dir, None) {
+        return Err(
+            "该隔离目录仍有存活浏览器进程，已跳过 Preferences 写入以防止配置被覆写损坏"
+                .to_string(),
+        );
+    }
+
     let default_dir = profile_dir.join("Default");
     fs::create_dir_all(&default_dir)
         .map_err(|e| format!("创建 Default 配置目录失败: {}", e))?;
@@ -920,13 +890,16 @@ pub fn ensure_brave_privacy_preferences(profile_dir: &Path) -> Result<(), String
         browser_map.insert("check_default_browser".to_string(), serde_json::json!(false));
     }
 
+    // 4. intl -> accept_languages 与启动参数 `--lang=en-US` 对齐
+    {
+        let intl_map = ensure_child_object(&mut root_obj, "intl");
+        intl_map.insert("accept_languages".to_string(), serde_json::json!("en-US,en"));
+    }
+
     let serialized = serde_json::to_string_pretty(&serde_json::Value::Object(root_obj))
         .map_err(|e| format!("序列化 Brave Preferences 失败: {}", e))?;
-    let tmp_path = default_dir.join("Preferences.tmp");
-    fs::write(&tmp_path, serialized.as_bytes())
-        .map_err(|e| format!("写入 Preferences.tmp 失败: {}", e))?;
-    fs::rename(&tmp_path, &prefs_path)
-        .map_err(|e| format!("替换 Preferences 失败: {}", e))?;
+    atomic_write_file(&prefs_path, serialized.as_bytes())
+        .map_err(|e| format!("原子写入 Preferences 失败: {}", e))?;
 
     Ok(())
 }
@@ -1057,6 +1030,14 @@ pub fn build_hardened_browser_args(profile_dir: &Path, forwarder_port: u16) -> V
 // 安全浏览器会话控制器（BrowserLauncher）
 // ============================================================================
 
+/// 启动结果扩展详情（承载浏览器信息、是否无感唤起已有实例以及换代理/换区防风控提示）
+#[derive(Debug, Clone)]
+pub struct LaunchDetailedResult {
+    pub browser: DetectedBrowser,
+    pub recovered_existing: bool,
+    pub env_notice: Option<String>,
+}
+
 struct ActiveBrowserSession {
     session_id: u64,
     proxy_id: String,
@@ -1071,6 +1052,7 @@ struct ActiveBrowserSession {
 
 pub struct BrowserLauncher {
     logger: Arc<Logger>,
+    lock_manager: Arc<ProcessLockManager>,
     active: Mutex<Option<ActiveBrowserSession>>,
     next_session_id: Mutex<u64>,
     state_listener: Mutex<Option<Arc<dyn Fn(BrowserLifecycleState) + Send + Sync>>>,
@@ -1081,11 +1063,16 @@ impl BrowserLauncher {
     pub fn new(logger: Arc<Logger>) -> Arc<Self> {
         Arc::new(Self {
             logger,
+            lock_manager: Arc::new(ProcessLockManager::new()),
             active: Mutex::new(None),
             next_session_id: Mutex::new(1),
             state_listener: Mutex::new(None),
             natural_exit_hook: Mutex::new(None),
         })
+    }
+
+    pub fn lock_manager(&self) -> &Arc<ProcessLockManager> {
+        &self.lock_manager
     }
 
     pub fn set_state_listener<F>(&self, cb: F)
@@ -1170,7 +1157,7 @@ impl BrowserLauncher {
         )
     }
 
-    /// 启动带多账号独立环境与出口时区/语言自动对齐的安全隔离浏览器
+    /// 启动带多账号独立环境与出口时区/语言自动对齐的安全隔离浏览器（向后兼容入口）
     #[allow(clippy::too_many_arguments)]
     pub fn launch_isolated_with_env(
         self: &Arc<Self>,
@@ -1183,23 +1170,111 @@ impl BrowserLauncher {
         exit_country_code: Option<&str>,
         forwarder_lease: ForwarderLease,
     ) -> Result<DetectedBrowser, HumanizedError> {
-        // 1. 防重复启动拦截
+        let proxy_key = proxy_id.clone();
+        self.launch_isolated_detailed(
+            proxy_id,
+            proxy_key,
+            proxy_name,
+            env_id,
+            env_name,
+            profile_dir,
+            custom_browser_path,
+            exit_country_code,
+            forwarder_lease,
+            false,
+        )
+        .map(|r| r.browser)
+    }
+
+    /// 完整隔离启动入口：绑定 `userDataDir` 物理锁 + 双重身份核验 + 僵尸锁自愈 + macOS 无窗口驻留自救 + 代理/地区变更对齐
+    #[allow(clippy::too_many_arguments)]
+    pub fn launch_isolated_detailed(
+        self: &Arc<Self>,
+        proxy_id: String,
+        proxy_key: String,
+        proxy_name: String,
+        env_id: String,
+        env_name: String,
+        profile_dir: PathBuf,
+        custom_browser_path: Option<&str>,
+        exit_country_code: Option<&str>,
+        forwarder_lease: ForwarderLease,
+        allow_auto_focus_existing: bool,
+    ) -> Result<LaunchDetailedResult, HumanizedError> {
+        // 1. 探测 Brave 浏览器真实独立二进制路径（严禁走 macOS `open -a`）
+        let detected = detect_browser(custom_browser_path, Some(&self.logger))?;
+        let forwarder_port = forwarder_lease.port();
+
+        // 2. 校验当前内存托管会话（若是同一隔离目录，支持优先无感唤起；否则先检查其物理进程是否实际已退出）
+        let mut stale_active_session_cleared = false;
         {
-            let guard = self.active.lock().unwrap_or_else(|p| p.into_inner());
+            let mut guard = self.active.lock().unwrap_or_else(|p| p.into_inner());
             if let Some(ref existing) = *guard {
-                if existing.proxy_id == proxy_id && existing.env_id == env_id {
-                    return Err(HumanizedError::profile_in_use(&proxy_name));
+                let existing_alive = existing.sandbox.is_alive()
+                    || ProcessLockManager::has_verified_active_process(
+                        &existing.profile_dir,
+                        Some(&existing.browser.path),
+                    );
+                if !existing_alive {
+                    // 内存会话已失活但后台监控尚未回收：立即自愈清理
+                    let dead_dir = existing.profile_dir.clone();
+                    let _ = guard.take();
+                    let _ = ProcessLockManager::cleanup_lock_files(&dead_dir);
+                    stale_active_session_cleared = true;
+                } else if existing.profile_dir == profile_dir {
+                    // 同一隔离目录仍在运行：若允许自动唤起（如 macOS 红叉后台驻留），先尝试无感打开/置前窗口
+                    if allow_auto_focus_existing && is_real_brave_binary(&detected.path) {
+                        let pids = crate::process_lock::find_processes_for_user_data_dir(
+                            &profile_dir,
+                            Some(&detected.path.to_string_lossy()),
+                        );
+                        if try_focus_or_open_isolated_window(
+                            &profile_dir,
+                            &detected.path,
+                            CLAUDE_WEB_URL,
+                            &pids,
+                            Some(&self.logger),
+                        )
+                        .is_ok()
+                        {
+                            return Ok(LaunchDetailedResult {
+                                browser: detected,
+                                recovered_existing: true,
+                                env_notice: None,
+                            });
+                        }
+                    }
+                    return Err(HumanizedError::profile_in_use_with_detail(
+                        &proxy_name,
+                        &format!(
+                            "Active session holds userDataDir={} (proxy={})",
+                            profile_dir.to_string_lossy(),
+                            proxy_name
+                        ),
+                        Some(&self.logger),
+                    ));
+                } else {
+                    return Err(HumanizedError::new(
+                        "BROWSER_ALREADY_RUNNING",
+                        format!(
+                            "已有安全浏览器正在运行（当前代理：{}），请先关闭后再启动新会话",
+                            existing.proxy_name
+                        ),
+                        format!(
+                            "Active safe browser session already exists for userDataDir={}",
+                            existing.profile_dir.to_string_lossy()
+                        ),
+                        Some(&self.logger),
+                    ));
                 }
-                return Err(HumanizedError::new(
-                    "BROWSER_ALREADY_RUNNING",
-                    format!(
-                        "已有安全浏览器正在运行（当前代理：{}），请先关闭后再启动新会话",
-                        existing.proxy_name
-                    ),
-                    "Active safe browser session already exists",
-                    Some(&self.logger),
-                ));
             }
+        }
+
+        if stale_active_session_cleared {
+            self.logger.warn(
+                LogKind::Launch,
+                "[LOCK_RECOVERED] 检测到失活的内存浏览器会话残留，已自动回收并放行启动",
+            );
         }
 
         fs::create_dir_all(&profile_dir).map_err(|e| {
@@ -1211,25 +1286,88 @@ impl BrowserLauncher {
             )
         })?;
 
-        if is_profile_dir_locked(&profile_dir) {
-            return Err(HumanizedError::profile_in_use(&proxy_name));
+        // 3. 物理锁严格绑定 `userDataDir`：双重身份核验 + 僵尸锁自动自愈回收
+        match self.lock_manager.inspect_and_recover(
+            &profile_dir,
+            Some(&detected.path),
+            Some(&self.logger),
+        ) {
+            LockInspectOutcome::Free | LockInspectOutcome::StaleRecovered { .. } => {}
+            LockInspectOutcome::Active { pids, metadata } => {
+                // macOS / Windows 后台驻留无感自救：仅当目标确为真实 Brave 二进制且锁记录的转发端口与当前一致时尝试自动唤起
+                let port_matches = metadata
+                    .as_ref()
+                    .and_then(|m| m.forwarder_port)
+                    .map(|p| p == forwarder_port)
+                    .unwrap_or(false);
+
+                if allow_auto_focus_existing && port_matches && is_real_brave_binary(&detected.path)
+                {
+                    if try_focus_or_open_isolated_window(
+                        &profile_dir,
+                        &detected.path,
+                        CLAUDE_WEB_URL,
+                        &pids,
+                        Some(&self.logger),
+                    )
+                    .is_ok()
+                    {
+                        self.logger.info(
+                            LogKind::Launch,
+                            format!(
+                                "检测到隔离目录已有同端口 Brave 驻留 (PID={:?})，已无感唤起窗口",
+                                pids
+                            ),
+                        );
+                        return Ok(LaunchDetailedResult {
+                            browser: detected,
+                            recovered_existing: true,
+                            env_notice: None,
+                        });
+                    }
+                }
+
+                let detail = format!(
+                    "Profile lock active for userDataDir={} | proxy={} | matchedPids={:?} | lockedPort={:?} | currentPort={}",
+                    profile_dir.to_string_lossy(),
+                    proxy_name,
+                    pids,
+                    metadata.as_ref().and_then(|m| m.forwarder_port),
+                    forwarder_port
+                );
+                return Err(HumanizedError::profile_in_use_with_detail(
+                    &proxy_name,
+                    &detail,
+                    Some(&self.logger),
+                ));
+            }
         }
 
-        // 启动前自动写入防泄露隐私策略（永久禁定位 + WebRTC 仅走代理通道 + 禁默认浏览器提示）
+        // 4. 校验并更新隔离目录的代理/区域/时区绑定元信息（防风控自动对齐）
+        let tz_iana = map_country_to_iana_timezone(exit_country_code);
+        let align_notice = ProcessLockManager::sync_env_binding_metadata(
+            &profile_dir,
+            &proxy_key,
+            exit_country_code,
+            tz_iana,
+            "en-US",
+            Some(&self.logger),
+        );
+
+        // 5. 启动前原子写入防泄露隐私策略（已确保无存活 Brave 进程，防止内存刷盘覆写）
         if let Err(pref_err) = ensure_brave_privacy_preferences(&profile_dir) {
             self.logger.warn(
                 LogKind::Launch,
-                format!("写入 Brave 隐私防泄露策略失败（将继续注入命令行参数防护）: {}", pref_err),
+                format!(
+                    "写入 Brave 隐私防泄露策略失败（将继续注入命令行参数防护）: {}",
+                    pref_err
+                ),
             );
         }
 
-        // 2. 探测 Brave 浏览器路径
-        let detected = detect_browser(custom_browser_path, Some(&self.logger))?;
         self.emit_state(BrowserLifecycleState::Launching);
 
-        // 3. 在系统级隔离沙箱（Win32 Job Object / macOS Process Group）中启动浏览器，并注入匹配时区 TZ 与 en-US 语言
-        let forwarder_port = forwarder_lease.port();
-        let tz_iana = map_country_to_iana_timezone(exit_country_code);
+        // 6. 直接拉起独立 Brave 二进制并放入系统级隔离沙箱（Win32 Job Object / macOS Process Group）
         let args = build_hardened_browser_args(&profile_dir, forwarder_port);
         let mut cmd = Command::new(&detected.path);
         cmd.args(&args)
@@ -1250,6 +1388,34 @@ impl BrowserLauncher {
             )
         })?;
 
+        // 7. 原子写入自定义进程锁元数据（绑定到 `userDataDir`）
+        let lock_meta = ProfileLockMetadata {
+            pid: root_pid,
+            user_data_dir: profile_dir.to_string_lossy().to_string(),
+            profile_name: env_name.clone(),
+            proxy_id: proxy_id.clone(),
+            executable_path: detected.path.to_string_lossy().to_string(),
+            created_at: chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
+            forwarder_port: Some(forwarder_port),
+        };
+        if let Err(lock_err) = ProcessLockManager::write_lock_metadata(&profile_dir, &lock_meta) {
+            self.logger.warn(
+                LogKind::Launch,
+                format!("写入自定义进程锁元数据失败（沙箱隔离仍生效）: {}", lock_err),
+            );
+        }
+
+        // 8. 启动后校验独立进程身份（确认子进程确为携带目标 `--user-data-dir` 的独立实例）
+        let verified_cmd = crate::process_lock::get_process_cmdline(root_pid)
+            .map(|c| {
+                crate::process_lock::matches_isolated_process(
+                    &c,
+                    &profile_dir,
+                    Some(&detected.path.to_string_lossy()),
+                )
+            })
+            .unwrap_or(false);
+
         let session_id = {
             let mut id_guard = self
                 .next_session_id
@@ -1263,10 +1429,11 @@ impl BrowserLauncher {
         self.logger.info(
             LogKind::Launch,
             format!(
-                "已启动安全浏览器: {} ({:?}) | 初始PID={} | 代理={} | 环境={} | 时区TZ={} | 语言=en-US | 本地转发端口=127.0.0.1:{}",
+                "已启动安全浏览器: {} ({:?}) | 初始PID={} | 独立身份校验={} | 代理={} | 环境={} | 时区TZ={} | 语言=en-US | 本地转发端口=127.0.0.1:{}",
                 detected.kind.display_name(),
                 detected.path,
                 root_pid,
+                if verified_cmd { "PASS" } else { "DEFERRED" },
                 proxy_name,
                 env_name,
                 tz_iana,
@@ -1290,7 +1457,7 @@ impl BrowserLauncher {
 
         self.emit_state(BrowserLifecycleState::Running);
 
-        // 4. 启动每秒一次的沙箱进程数 + 配置目录锁存活监控协程
+        // 9. 启动每秒一次的沙箱进程数 + 双重身份进程锁存活监控协程
         let launcher_clone = self.clone();
         tokio::spawn(async move {
             let launch_instant = Instant::now();
@@ -1312,9 +1479,15 @@ impl BrowserLauncher {
                     if sess.sandbox.is_alive() {
                         true
                     } else if launch_instant.elapsed() < Duration::from_secs(3) {
-                        is_profile_dir_locked(&sess.profile_dir)
+                        ProcessLockManager::has_verified_active_process(
+                            &sess.profile_dir,
+                            Some(&sess.browser.path),
+                        )
                     } else {
-                        is_profile_dir_locked(&sess.profile_dir)
+                        ProcessLockManager::has_verified_active_process(
+                            &sess.profile_dir,
+                            Some(&sess.browser.path),
+                        )
                     }
                 };
 
@@ -1332,10 +1505,11 @@ impl BrowserLauncher {
                     };
 
                     if let Some(sess) = removed {
+                        let _ = ProcessLockManager::cleanup_lock_files(&sess.profile_dir);
                         launcher_clone.logger.info(
                             LogKind::Launch,
                             format!(
-                                "检测到安全浏览器已退出 (代理: {})，自动释放本地转发端口",
+                                "检测到安全浏览器已退出 (代理: {})，已清理隔离锁并自动释放本地转发端口",
                                 sess.proxy_name
                             ),
                         );
@@ -1357,7 +1531,116 @@ impl BrowserLauncher {
             }
         });
 
-        Ok(detected)
+        Ok(LaunchDetailedResult {
+            browser: detected,
+            recovered_existing: false,
+            env_notice: align_notice.message,
+        })
+    }
+
+    /// 唤起当前隔离目录正在后台驻留的 Brave 实例（用于「唤起已有窗口」按钮）
+    pub fn focus_isolated_profile(
+        &self,
+        profile_dir: &Path,
+        custom_browser_path: Option<&str>,
+    ) -> Result<String, HumanizedError> {
+        let detected = detect_browser(custom_browser_path, Some(&self.logger))?;
+        let pids = crate::process_lock::find_processes_for_user_data_dir(
+            profile_dir,
+            Some(&detected.path.to_string_lossy()),
+        );
+        if pids.is_empty() {
+            // 实际已无存活进程：顺手清理残锁并提示可直接重新启动
+            let _ = ProcessLockManager::cleanup_lock_files(profile_dir);
+            return Err(HumanizedError::new(
+                "PROFILE_NOT_RUNNING",
+                "未检测到该隔离环境的后台浏览器进程（已自动清理残留锁） → 请直接点击「启动安全浏览器访问 Claude」",
+                format!("No active isolated process for {}", profile_dir.to_string_lossy()),
+                Some(&self.logger),
+            ));
+        }
+
+        try_focus_or_open_isolated_window(
+            profile_dir,
+            &detected.path,
+            CLAUDE_WEB_URL,
+            &pids,
+            Some(&self.logger),
+        )
+        .map_err(|e| {
+            HumanizedError::new(
+                "FOCUS_BROWSER_FAILED",
+                "未能唤起后台浏览器窗口 → 请点击「关闭此隔离实例并重启」恢复",
+                e,
+                Some(&self.logger),
+            )
+        })
+    }
+
+    /// 仅精准终止命令行严格匹配当前 `userDataDir` 的隔离进程（先温和终止，超时 2.5s 再强杀），绝不触碰用户日常 Brave
+    pub fn terminate_isolated_profile(
+        &self,
+        profile_dir: &Path,
+        custom_browser_path: Option<&str>,
+        reason: &str,
+    ) -> Result<usize, HumanizedError> {
+        // 若内存托管会话正好对应当前 profile_dir，先安全卸下并终止其沙箱进程组
+        let removed_matching_session = {
+            let mut guard = self.active.lock().unwrap_or_else(|p| p.into_inner());
+            if guard
+                .as_ref()
+                .map(|s| s.profile_dir == profile_dir)
+                .unwrap_or(false)
+            {
+                guard.take()
+            } else {
+                None
+            }
+        };
+
+        let expected_exe = custom_browser_path
+            .and_then(|p| resolve_browser_executable_path(Path::new(p)))
+            .or_else(|| {
+                removed_matching_session
+                    .as_ref()
+                    .map(|s| s.browser.path.clone())
+            })
+            .or_else(|| detect_browser(custom_browser_path, None).ok().map(|d| d.path));
+
+        // 优先执行温和终止（最多等待 2.5s）→ 超时精准强杀
+        let killed = self
+            .lock_manager
+            .terminate_isolated_processes(
+                profile_dir,
+                expected_exe.as_deref(),
+                Duration::from_millis(2500),
+                Some(&self.logger),
+            )
+            .map_err(|e| {
+                HumanizedError::new(
+                    "TERMINATE_ISOLATED_FAILED",
+                    "关闭当前隔离浏览器实例超时 → 请检查系统权限或重试",
+                    e,
+                    Some(&self.logger),
+                )
+            })?;
+
+        if let Some(mut sess) = removed_matching_session {
+            sess.sandbox.terminate_all();
+            self.logger.info(
+                LogKind::Launch,
+                format!(
+                    "已关闭当前隔离浏览器会话 (代理: {}，原因: {})",
+                    sess.proxy_name, reason
+                ),
+            );
+            drop(sess);
+            self.emit_state(BrowserLifecycleState::Exited);
+            self.emit_state(BrowserLifecycleState::Idle);
+        }
+
+        let _ = ProcessLockManager::cleanup_lock_files(profile_dir);
+        Ok(killed)
     }
 
     /// 强制终止安全浏览器整个隔离进程树并立即释放 Forwarder 引用（供安全熔断或用户点击「关闭安全浏览器」调用）
@@ -1368,11 +1651,13 @@ impl BrowserLauncher {
         };
 
         if let Some(mut sess) = removed {
+            let dir_to_clean = sess.profile_dir.clone();
             sess.sandbox.terminate_all();
+            let _ = ProcessLockManager::cleanup_lock_files(&dir_to_clean);
             self.logger.info(
                 LogKind::Launch,
                 format!(
-                    "已强制终止安全浏览器隔离进程树 (代理: {}，原因: {})",
+                    "已强制终止安全浏览器隔离进程树并清理锁 (代理: {}，原因: {})",
                     sess.proxy_name, reason
                 ),
             );
@@ -1384,4 +1669,8 @@ impl BrowserLauncher {
             false
         }
     }
+}
+
+fn is_real_brave_binary(path: &Path) -> bool {
+    path.to_string_lossy().to_ascii_lowercase().contains("brave")
 }

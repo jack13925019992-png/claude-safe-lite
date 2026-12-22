@@ -182,6 +182,8 @@ export type LaunchBrowserResponse =
       outcome: "launched";
       browser: DetectedBrowser;
       forwarderPort: number;
+      recoveredExisting?: boolean;
+      envNotice?: string | null;
     }
   | {
       outcome: "needsWarningConfirm";
@@ -220,6 +222,8 @@ export interface NetworkRepairResult {
   probeLatencyMs: number | null;
   watchdogPaused: boolean;
   cancelledByUser: boolean;
+  forwarderPort?: number | null;
+  portChangedWarning?: string | null;
   headline: string;
   message: string;
   troubleshootSteps: string[];

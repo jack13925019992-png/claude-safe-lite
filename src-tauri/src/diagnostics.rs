@@ -432,14 +432,228 @@ fn status_cn(st: LightStatus) -> &'static str {
     }
 }
 
-fn sanitize_local_user_path(raw_path: &str) -> String {
-    if let Some(home) = dirs::home_dir() {
-        let home_str = home.to_string_lossy();
-        if !home_str.is_empty() && raw_path.starts_with(home_str.as_ref()) {
-            return raw_path.replacen(home_str.as_ref(), "~", 1);
+/// 统一脱敏过滤器 `sanitize_diagnostic()`：
+/// 1. 剥离内联 URL 代理账密（`user:pass@`）及已注册凭据；
+/// 2. 掩码授权码/卡密（`CL-XXXX-...`）、Bearer/API Token 与敏感键值；
+/// 3. 将本机绝对路径中的真实用户名替换为 `~` 或 `<USER>`；
+/// 4. 对已知敏感代理域名/主机与非回环 IPv4 执行 `***` 脱敏。
+pub fn sanitize_diagnostic(
+    raw: &str,
+    logger: Option<&crate::logger::Logger>,
+    known_hosts: &[String],
+    known_codes: &[String],
+) -> String {
+    let step1 = match logger {
+        Some(l) => l.sanitize(raw),
+        None => crate::logger::redact_inline_url_credentials(raw),
+    };
+    let step2 = scrub_text_for_diagnostics(&step1, known_hosts, known_codes);
+    let step3 = redact_sensitive_tokens(&step2);
+    sanitize_local_paths(&step3)
+}
+
+/// 面向前端报错横幅与无上下文场景的轻量化脱敏（强制剥离 URL 账密、卡密/Token 与系统路径用户名）
+pub fn sanitize_diagnostic_for_banner(raw: &str) -> String {
+    let step1 = crate::logger::redact_inline_url_credentials(raw);
+    let step2 = redact_sensitive_tokens(&step1);
+    sanitize_local_paths(&step2)
+}
+
+/// 掩码文本中的授权码/卡密、Bearer Token、API Key 与敏感键值对（`password=`/`token=`/`secret=`）
+pub fn redact_sensitive_tokens(input: &str) -> String {
+    let mut out = redact_inline_license_codes(input);
+    out = redact_prefixed_secret(&out, "Bearer ", true);
+    out = redact_prefixed_secret(&out, "bearer ", true);
+    out = redact_prefixed_secret(&out, "sk-ant-", false);
+    out = redact_prefixed_secret(&out, "sk-", false);
+    for key in [
+        "password=",
+        "passwd=",
+        "license_code=",
+        "licenseCode=",
+        "access_token=",
+        "refresh_token=",
+        "api_key=",
+        "apiKey=",
+        "secret=",
+        "token=",
+    ] {
+        out = redact_kv_secret(&out, key);
+    }
+    out
+}
+
+fn is_token_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '+' | '/' | '=' | ':' | '~')
+}
+
+fn redact_prefixed_secret(input: &str, prefix: &str, keep_prefix: bool) -> String {
+    if !input.contains(prefix) {
+        return input.to_string();
+    }
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(pos) = rest.find(prefix) {
+        out.push_str(&rest[..pos]);
+        let after = &rest[pos + prefix.len()..];
+        let tok_len = after
+            .find(|c: char| !is_token_char(c))
+            .unwrap_or(after.len());
+        // 对 sk- 至少匹配 10 个字符避免误伤普通单词
+        let min_len = if prefix == "sk-" { 10 } else { 4 };
+        if tok_len >= min_len {
+            if keep_prefix {
+                out.push_str(prefix);
+            }
+            out.push_str("***");
+            rest = &after[tok_len..];
+        } else {
+            out.push_str(prefix);
+            rest = after;
         }
     }
-    raw_path.to_string()
+    out.push_str(rest);
+    out
+}
+
+fn redact_kv_secret(input: &str, key: &str) -> String {
+    let lower_key = key.to_ascii_lowercase();
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while !rest.is_empty() {
+        let lower_rest = rest.to_ascii_lowercase();
+        let Some(pos) = lower_rest.find(&lower_key) else {
+            out.push_str(rest);
+            break;
+        };
+        // 确保键名前不是字母数字（防止误匹配无关长词）
+        let prev_ok = if pos == 0 {
+            true
+        } else {
+            !rest[..pos]
+                .chars()
+                .next_back()
+                .map(|c| c.is_ascii_alphanumeric() || c == '_')
+                .unwrap_or(false)
+        };
+        let key_end = pos + key.len();
+        out.push_str(&rest[..key_end]);
+        let after = &rest[key_end..];
+        if !prev_ok {
+            rest = after;
+            continue;
+        }
+        let val_end = after
+            .find(|c: char| {
+                c.is_whitespace() || matches!(c, '&' | ',' | ';' | ')' | ']' | '}' | '"' | '\'' | '|')
+            })
+            .unwrap_or(after.len());
+        if val_end > 0 {
+            out.push_str("***");
+            rest = &after[val_end..];
+        } else {
+            rest = after;
+        }
+    }
+    out
+}
+
+/// 将任意文本中出现的本机用户绝对路径（当前用户目录、`/Users/<name>`、`/home/<name>`、`C:\Users\<name>`）统一脱敏为 `~` 或 `<USER>`
+pub fn sanitize_local_paths(raw: &str) -> String {
+    let mut out = raw.to_string();
+
+    if let Some(home) = dirs::home_dir() {
+        let home_str = home.to_string_lossy().to_string();
+        if home_str.len() > 1 && out.contains(&home_str) {
+            out = out.replace(&home_str, "~");
+        }
+        let home_slash = home_str.replace('\\', "/");
+        if home_slash.len() > 1 && home_slash != home_str && out.contains(&home_slash) {
+            out = out.replace(&home_slash, "~");
+        }
+    }
+
+    out = mask_user_segment_after_prefix(&out, "/Users/", '/');
+    out = mask_user_segment_after_prefix(&out, "/home/", '/');
+    out = mask_windows_users_path(&out);
+    out
+}
+
+fn mask_user_segment_after_prefix(input: &str, prefix: &str, sep: char) -> String {
+    if !input.contains(prefix) {
+        return input.to_string();
+    }
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(pos) = rest.find(prefix) {
+        out.push_str(&rest[..pos + prefix.len()]);
+        let after = &rest[pos + prefix.len()..];
+        let seg_end = after
+            .find(|c: char| {
+                c == sep
+                    || c == '\\'
+                    || c.is_whitespace()
+                    || matches!(c, '"' | '\'' | ')' | ']' | ',' | ';')
+            })
+            .unwrap_or(after.len());
+        let seg = &after[..seg_end];
+        if seg.is_empty() || seg == "<USER>" || seg == "Shared" || seg == "Public" {
+            out.push_str(seg);
+        } else {
+            out.push_str("<USER>");
+        }
+        rest = &after[seg_end..];
+    }
+    out.push_str(rest);
+    out
+}
+
+fn mask_windows_users_path(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let bytes = input.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        // 匹配形如 C:\Users\<name> 或 c:/Users/<name>
+        if i + 9 <= bytes.len()
+            && bytes[i].is_ascii_alphabetic()
+            && bytes[i + 1] == b':'
+            && (bytes[i + 2] == b'\\' || bytes[i + 2] == b'/')
+            && input[i + 3..].len() >= 6
+            && input[i + 3..i + 8].eq_ignore_ascii_case("users")
+            && (bytes[i + 8] == b'\\' || bytes[i + 8] == b'/')
+        {
+            out.push_str(&input[i..i + 9]);
+            let after = &input[i + 9..];
+            let seg_end = after
+                .find(|c: char| {
+                    c == '\\'
+                        || c == '/'
+                        || c.is_whitespace()
+                        || matches!(c, '"' | '\'' | ')' | ']' | ',' | ';')
+                })
+                .unwrap_or(after.len());
+            let seg = &after[..seg_end];
+            if seg.is_empty()
+                || seg == "<USER>"
+                || seg.eq_ignore_ascii_case("Public")
+                || seg.eq_ignore_ascii_case("Default")
+            {
+                out.push_str(seg);
+            } else {
+                out.push_str("<USER>");
+            }
+            i += 9 + seg_end;
+            continue;
+        }
+        let ch = input[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn sanitize_local_user_path(raw_path: &str) -> String {
+    sanitize_local_paths(raw_path)
 }
 
 /// 生成完整的一键脱敏诊断报告文本
@@ -582,6 +796,42 @@ pub fn build_sanitized_diagnostic_report(ctx: &AppContext) -> String {
         if cb.locked { "是" } else { "否" }
     ));
 
+    lines.push("---------------- 锁与进程诊断块 (已脱敏) ----------------".to_string());
+    let active_profile_dir = active_proxy_id
+        .as_ref()
+        .map(|pid| ctx.proxy_store.profile_dir_for_env(pid, &active_env_id))
+        .unwrap_or_else(|| ctx.proxy_store.sandbox_dir());
+    let lock_diag = ctx
+        .browser_launcher
+        .lock_manager()
+        .diagnostic_snapshot(&active_profile_dir);
+    lines.push(format!("目标隔离目录: {}", lock_diag.user_data_dir));
+    if let Some(ref meta) = lock_diag.lock_metadata {
+        lines.push(format!(
+            "锁文件元数据: pid={} | createdAt={} | proxyId={} | profile={} | port={:?} | exe={}",
+            meta.pid,
+            meta.created_at,
+            meta.proxy_id,
+            meta.profile_name,
+            meta.forwarder_port,
+            meta.executable_path
+        ));
+    } else if lock_diag.lock_file_present {
+        lines.push("锁文件元数据: 存在但无法解析（下次启动将自动回收）".to_string());
+    } else {
+        lines.push("锁文件元数据: 无锁文件".to_string());
+    }
+    lines.push(format!(
+        "匹配 userDataDir 的存活 PID 数: {} 个 ({:?})",
+        lock_diag.matching_alive_pids.len(),
+        lock_diag.matching_alive_pids
+    ));
+    lines.push(format!("最近一次检锁/自愈结果: {}", lock_diag.last_check_result));
+    if let Some(ref rec) = lock_diag.last_recovery_event {
+        lines.push(format!("最近一次自愈记录: {}", rec));
+    }
+    lines.push(format!("当前绑定本地转发端口: {}", forwarder_desc));
+
     lines.push("---------------- 五项安全检测状态 ----------------".to_string());
     if let Some(rep) = ctx.checker.latest_report() {
         let masked_exit_ip = rep
@@ -603,8 +853,12 @@ pub fn build_sanitized_diagnostic_report(ctx: &AppContext) -> String {
                 .latency_ms
                 .map(|ms| format!(" ({}ms)", ms))
                 .unwrap_or_default();
-            let raw_sum = ctx.logger.sanitize(&item.summary);
-            let safe_sum = scrub_text_for_diagnostics(&raw_sum, &known_hosts, &known_codes);
+            let safe_sum = sanitize_diagnostic(
+                &item.summary,
+                Some(&ctx.logger),
+                &known_hosts,
+                &known_codes,
+            );
             lines.push(format!(
                 "  [0{} {}] {}{} - {}",
                 item.index,
@@ -647,12 +901,21 @@ pub fn build_sanitized_diagnostic_report(ctx: &AppContext) -> String {
         lines.push("  (暂无运行日志记录)".to_string());
     } else {
         for raw_line in recent_30 {
-            let step1 = ctx.logger.sanitize(raw_line);
-            let step2 = scrub_text_for_diagnostics(&step1, &known_hosts, &known_codes);
-            lines.push(format!("  {}", step2));
+            let safe_line = sanitize_diagnostic(
+                raw_line,
+                Some(&ctx.logger),
+                &known_hosts,
+                &known_codes,
+            );
+            lines.push(format!("  {}", safe_line));
         }
     }
     lines.push("=================================================================".to_string());
 
-    lines.join("\n")
+    sanitize_diagnostic(
+        &lines.join("\n"),
+        Some(&ctx.logger),
+        &known_hosts,
+        &known_codes,
+    )
 }

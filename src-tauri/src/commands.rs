@@ -89,6 +89,8 @@ pub enum LaunchBrowserResponse {
     Launched {
         browser: DetectedBrowser,
         forwarder_port: u16,
+        recovered_existing: bool,
+        env_notice: Option<String>,
     },
     #[serde(rename_all = "camelCase")]
     NeedsWarningConfirm {
@@ -104,6 +106,20 @@ pub enum LaunchBrowserResponse {
         reason: HumanizedError,
         report: Option<CheckReport>,
     },
+}
+
+fn acquire_op_guard(
+    ctx: &AppContext,
+    op_name: &str,
+) -> Result<crate::OperationGuard, HumanizedError> {
+    ctx.op_coordinator.try_acquire(op_name).map_err(|busy| {
+        HumanizedError::new(
+            "OPERATION_IN_PROGRESS",
+            format!("正在执行「{}」，请等待当前操作完成后再试", busy),
+            format!("Rejected concurrent '{}' while '{}' is in-flight", op_name, busy),
+            Some(&ctx.logger),
+        )
+    })
 }
 
 fn map_store_err(err: StoreError, ctx: &AppContext) -> HumanizedError {
@@ -435,6 +451,7 @@ pub async fn set_active_proxy(
     id: String,
     ctx: State<'_, AppContext>,
 ) -> Result<ProxyView, HumanizedError> {
+    let _op_guard = acquire_op_guard(&ctx, "切换代理配置")?;
     if let Some(running_id) = ctx.browser_launcher.running_proxy_id() {
         if running_id != id {
             return Err(HumanizedError::new(
@@ -484,6 +501,7 @@ pub async fn run_checks(
     app: AppHandle,
     ctx: State<'_, AppContext>,
 ) -> Result<CheckReport, HumanizedError> {
+    let _op_guard = acquire_op_guard(&ctx, "五项安全检测")?;
     ctx.proxy_store
         .ensure_authorized()
         .map_err(|e| map_store_err(e, &ctx))?;
@@ -557,16 +575,16 @@ pub fn cancel_checks(ctx: State<'_, AppContext>) {
     ctx.checker.cancel_current();
 }
 
-#[tauri::command]
-pub async fn launch_browser(
+async fn launch_browser_core(
     force: bool,
     allow_warnings: Option<bool>,
-    app: AppHandle,
-    ctx: State<'_, AppContext>,
+    allow_auto_focus_existing: bool,
+    app: &AppHandle,
+    ctx: &AppContext,
 ) -> Result<LaunchBrowserResponse, HumanizedError> {
     ctx.proxy_store
         .ensure_authorized()
-        .map_err(|e| map_store_err(e, &ctx))?;
+        .map_err(|e| map_store_err(e, ctx))?;
 
     // 0. 首次强制净化门禁（新装空白用户必须先完成一次净化，老用户已自动无感置为 true）
     if !ctx.proxy_store.has_initial_purified() {
@@ -613,7 +631,7 @@ pub async fn launch_browser(
     let upstream = ctx
         .proxy_store
         .resolve_active_upstream()
-        .map_err(|e| map_store_err(e, &ctx))?
+        .map_err(|e| map_store_err(e, ctx))?
         .ok_or_else(|| {
             ctx.record_error_code("NO_ACTIVE_PROXY");
             HumanizedError::new(
@@ -733,9 +751,11 @@ pub async fn launch_browser(
     let profile_dir = ctx
         .proxy_store
         .profile_dir_for_env(&upstream.id, &active_env_id);
+    let proxy_key = format!("{}@{}:{}", upstream.id, upstream.host, upstream.port);
 
-    let detected = ctx.browser_launcher.launch_isolated_with_env(
+    let launch_res = ctx.browser_launcher.launch_isolated_detailed(
         upstream.id.clone(),
+        proxy_key,
         upstream.name.clone(),
         active_env_id,
         active_env_name,
@@ -743,6 +763,7 @@ pub async fn launch_browser(
         settings.custom_browser_path.as_deref(),
         baseline_country.as_deref(),
         lease,
+        allow_auto_focus_existing,
     )?;
 
     // 若开启安全模式则启动 Watchdog 后台双引擎巡检
@@ -774,12 +795,111 @@ pub async fn launch_browser(
         }
     }
 
-    ctx.refresh_tray_visual(&app);
+    ctx.refresh_tray_visual(app);
 
     Ok(LaunchBrowserResponse::Launched {
-        browser: detected,
+        browser: launch_res.browser,
         forwarder_port,
+        recovered_existing: launch_res.recovered_existing,
+        env_notice: launch_res.env_notice,
     })
+}
+
+#[tauri::command]
+pub async fn launch_browser(
+    force: bool,
+    allow_warnings: Option<bool>,
+    app: AppHandle,
+    ctx: State<'_, AppContext>,
+) -> Result<LaunchBrowserResponse, HumanizedError> {
+    let _op_guard = acquire_op_guard(&ctx, "启动安全浏览器")?;
+    launch_browser_core(force, allow_warnings, true, &app, &ctx).await
+}
+
+#[tauri::command]
+pub async fn focus_isolated_browser(
+    ctx: State<'_, AppContext>,
+) -> Result<String, HumanizedError> {
+    let _op_guard = acquire_op_guard(&ctx, "唤起已有安全浏览器窗口")?;
+    ctx.proxy_store
+        .ensure_authorized()
+        .map_err(|e| map_store_err(e, &ctx))?;
+
+    let active_proxy_id = ctx.proxy_store.active_proxy_id().ok_or_else(|| {
+        HumanizedError::new(
+            "NO_ACTIVE_PROXY",
+            "请先添加并保存真实代理配置",
+            "No active proxy configured",
+            Some(&ctx.logger),
+        )
+    })?;
+    let active_env_id = ctx.proxy_store.active_browser_env_id();
+    let profile_dir = ctx
+        .proxy_store
+        .profile_dir_for_env(&active_proxy_id, &active_env_id);
+    let custom_path = ctx.proxy_store.get_settings().custom_browser_path;
+    let launcher = ctx.browser_launcher.clone();
+
+    tokio::task::spawn_blocking(move || {
+        launcher.focus_isolated_profile(&profile_dir, custom_path.as_deref())
+    })
+    .await
+    .map_err(|e| {
+        HumanizedError::new(
+            "FOCUS_TASK_PANIC",
+            "唤起已有安全浏览器窗口异常中断",
+            e.to_string(),
+            Some(&ctx.logger),
+        )
+    })?
+}
+
+#[tauri::command]
+pub async fn restart_isolated_browser(
+    force: Option<bool>,
+    allow_warnings: Option<bool>,
+    app: AppHandle,
+    ctx: State<'_, AppContext>,
+) -> Result<LaunchBrowserResponse, HumanizedError> {
+    let _op_guard = acquire_op_guard(&ctx, "关闭此隔离实例并重启")?;
+    ctx.proxy_store
+        .ensure_authorized()
+        .map_err(|e| map_store_err(e, &ctx))?;
+
+    let active_proxy_id = ctx.proxy_store.active_proxy_id().ok_or_else(|| {
+        HumanizedError::new(
+            "NO_ACTIVE_PROXY",
+            "请先添加并保存真实代理配置",
+            "No active proxy configured",
+            Some(&ctx.logger),
+        )
+    })?;
+    let active_env_id = ctx.proxy_store.active_browser_env_id();
+    let profile_dir = ctx
+        .proxy_store
+        .profile_dir_for_env(&active_proxy_id, &active_env_id);
+    let custom_path = ctx.proxy_store.get_settings().custom_browser_path;
+    let launcher = ctx.browser_launcher.clone();
+
+    tokio::task::spawn_blocking(move || {
+        launcher.terminate_isolated_profile(
+            &profile_dir,
+            custom_path.as_deref(),
+            "用户点击「关闭此隔离实例并重启」",
+        )
+    })
+    .await
+    .map_err(|e| {
+        HumanizedError::new(
+            "RESTART_TASK_PANIC",
+            "关闭当前隔离实例并重启异常中断",
+            e.to_string(),
+            Some(&ctx.logger),
+        )
+    })??;
+
+    // 确认隔离进程彻底退出并清锁后，直接重新拉起安全浏览器
+    launch_browser_core(force.unwrap_or(false), allow_warnings, false, &app, &ctx).await
 }
 
 #[tauri::command]
@@ -804,6 +924,7 @@ pub fn create_browser_env(
     name: String,
     ctx: State<'_, AppContext>,
 ) -> Result<BrowserEnvStateResponse, HumanizedError> {
+    let _op_guard = acquire_op_guard(&ctx, "新建独立浏览器环境")?;
     if ctx.browser_launcher.is_running() {
         return Err(HumanizedError::new(
             "BROWSER_RUNNING_ENV_BLOCKED",
@@ -832,6 +953,7 @@ pub fn set_active_browser_env(
     env_id: String,
     ctx: State<'_, AppContext>,
 ) -> Result<BrowserEnvStateResponse, HumanizedError> {
+    let _op_guard = acquire_op_guard(&ctx, "切换独立浏览器环境")?;
     if let Some(running_env) = ctx.browser_launcher.running_env_id() {
         if running_env != env_id {
             return Err(HumanizedError::new(
@@ -1000,6 +1122,7 @@ pub async fn purify_environment(
     app: AppHandle,
     ctx: State<'_, AppContext>,
 ) -> Result<PurifySummary, HumanizedError> {
+    let _op_guard = acquire_op_guard(&ctx, "一键净化环境")?;
     let browser_launcher = ctx.browser_launcher.clone();
     let proxy_store = ctx.proxy_store.clone();
     let logger = ctx.logger.clone();
@@ -1034,12 +1157,38 @@ pub async fn repair_network(
     app: AppHandle,
     ctx: State<'_, AppContext>,
 ) -> Result<NetworkRepairResult, HumanizedError> {
+    let _op_guard = acquire_op_guard(&ctx, "一键修复断网")?;
     // 1. 防止与安全模式 45 秒巡检打架：先暂停后台巡检与进行中的检测，但不破坏本地转发器服务
+    let before_port = ctx.forwarder_mgr.active_port();
+    let browser_was_running = ctx.browser_launcher.is_running();
     let watchdog_was_active = ctx.watchdog.snapshot().monitoring_active;
     ctx.checker.cancel_current();
     ctx.watchdog.stop_monitoring();
 
-    let result = execute_network_repair(watchdog_was_active, &ctx.logger).await;
+    let mut result = execute_network_repair(watchdog_was_active, &ctx.logger).await;
+
+    // 2. 校验并维持本地转发器端口一致性（优先复用原端口，若端口变更则明确提示而非静默断联）
+    ctx.sync_background_forwarder().await;
+    let after_port = ctx.forwarder_mgr.active_port();
+    result.forwarder_port = after_port;
+    if let (Some(old_p), Some(new_p)) = (before_port, after_port) {
+        if old_p != new_p {
+            let warn = format!(
+                "本地转发端口已从 127.0.0.1:{} 变更为 127.0.0.1:{}；为防止隔离浏览器/CLI/桌面端断联，请重启已打开的安全浏览器或终端。",
+                old_p, new_p
+            );
+            ctx.logger.warn(LogKind::App, &warn);
+            result.port_changed_warning = Some(warn);
+        }
+    } else if browser_was_running && after_port.is_none() {
+        let warn = "检测到本地转发器当前处于停止状态；为保证 Fail-Closed 防直连安全，请重新检测后再重启安全浏览器。".to_string();
+        ctx.logger.warn(LogKind::App, &warn);
+        result.port_changed_warning = Some(warn);
+    }
+
+    result.technical_detail =
+        crate::diagnostics::sanitize_diagnostic_for_banner(&result.technical_detail);
+
     if result.connectivity_ok {
         ctx.clear_error_code();
     } else {

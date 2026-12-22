@@ -118,6 +118,14 @@ export const api = {
 
   closeBrowser: () => invoke<boolean>("close_browser"),
 
+  focusIsolatedBrowser: () => invoke<string>("focus_isolated_browser"),
+
+  restartIsolatedBrowser: (force?: boolean, allowWarnings?: boolean) =>
+    invoke<LaunchBrowserResponse>("restart_isolated_browser", {
+      force: force ?? null,
+      allowWarnings: allowWarnings ?? null,
+    }),
+
   createBrowserEnv: (name: string) =>
     invoke<BrowserEnvStateResponse>("create_browser_env", { name }),
 

@@ -27,8 +27,10 @@ impl HumanizedError {
         logger: Option<&Logger>,
     ) -> Self {
         let detail = match logger {
-            Some(l) => l.sanitize(raw_detail.as_ref()),
-            None => raw_detail.as_ref().to_string(),
+            Some(l) => crate::diagnostics::sanitize_diagnostic_for_banner(
+                &l.sanitize(raw_detail.as_ref()),
+            ),
+            None => crate::diagnostics::sanitize_diagnostic_for_banner(raw_detail.as_ref()),
         };
         Self {
             code: code.into(),
@@ -109,11 +111,26 @@ impl HumanizedError {
     }
 
     pub fn profile_in_use(proxy_name: &str) -> Self {
+        Self::profile_in_use_with_detail(
+            proxy_name,
+            &format!("Profile lock active for proxy: {}", proxy_name),
+            None,
+        )
+    }
+
+    pub fn profile_in_use_with_detail(
+        proxy_name: &str,
+        raw_detail: &str,
+        logger: Option<&Logger>,
+    ) -> Self {
         Self::new(
             "PROFILE_LOCKED",
-            "该代理配置的安全浏览器已在运行，请先关闭后再试",
-            format!("Profile lock active for proxy: {}", proxy_name),
-            None,
+            format!(
+                "当前隔离环境（{}）的安全浏览器仍在后台运行 → 可点击「唤起已有窗口」或「关闭此隔离实例并重启」",
+                proxy_name
+            ),
+            raw_detail,
+            logger,
         )
     }
 

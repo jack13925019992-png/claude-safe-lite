@@ -10,6 +10,7 @@ pub mod human_errors;
 pub mod license;
 pub mod logger;
 pub mod network_repair;
+pub mod process_lock;
 pub mod proxy_store;
 pub mod socks5;
 pub mod tool_launcher;
@@ -34,6 +35,60 @@ use crate::proxy_store::{resolve_default_app_data_dir, ProxyStore};
 use crate::tray::{focus_main_window, send_windows_notification, TrayManager, TrayVisualState};
 use crate::watchdog::Watchdog;
 
+/// 全局防重入操作互斥状态机（In-flight Guard）：
+/// 防止用户双击「启动浏览器」或并发点击「启动 + 一键净化 / 修复断网 / 切换代理」导致自锁竞态。
+pub struct OperationCoordinator {
+    in_flight: Mutex<Option<String>>,
+}
+
+impl Default for OperationCoordinator {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl OperationCoordinator {
+    pub fn new() -> Self {
+        Self {
+            in_flight: Mutex::new(None),
+        }
+    }
+
+    /// 尝试抢占全局互斥操作权；若已有其他高危/关键操作进行中，立即返回冲突的当前操作名称。
+    pub fn try_acquire(self: &Arc<Self>, op_label: impl Into<String>) -> Result<OperationGuard, String> {
+        let label = op_label.into();
+        let mut guard = self.in_flight.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(ref current) = *guard {
+            return Err(current.clone());
+        }
+        *guard = Some(label.clone());
+        Ok(OperationGuard {
+            coordinator: self.clone(),
+            _label: label,
+        })
+    }
+
+    pub fn current_operation(&self) -> Option<String> {
+        self.in_flight
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
+}
+
+pub struct OperationGuard {
+    coordinator: Arc<OperationCoordinator>,
+    _label: String,
+}
+
+impl Drop for OperationGuard {
+    fn drop(&mut self) {
+        if let Ok(mut g) = self.coordinator.in_flight.lock() {
+            *g = None;
+        }
+    }
+}
+
 /// 应用全局共享上下文
 pub struct AppContext {
     pub logger: Arc<Logger>,
@@ -43,6 +98,7 @@ pub struct AppContext {
     pub browser_launcher: Arc<BrowserLauncher>,
     pub watchdog: Arc<Watchdog>,
     pub tray_mgr: Arc<TrayManager>,
+    pub op_coordinator: Arc<OperationCoordinator>,
     pub background_lease: Mutex<Option<ForwarderLease>>,
     pub last_error_code: Mutex<Option<String>>,
 }
@@ -185,6 +241,7 @@ pub fn run() {
             browser_launcher,
             watchdog,
             tray_mgr,
+            op_coordinator: Arc::new(OperationCoordinator::new()),
             background_lease: Mutex::new(None),
             last_error_code: Mutex::new(None),
         })
@@ -352,6 +409,8 @@ pub fn run() {
             commands::cancel_checks,
             commands::launch_browser,
             commands::close_browser,
+            commands::focus_isolated_browser,
+            commands::restart_isolated_browser,
             commands::create_browser_env,
             commands::set_active_browser_env,
             commands::get_diagnostic_report,

@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api, events, normalizeError } from "./api";
 import { ErrorBanner } from "./components/ErrorBanner";
+import { formatProxyOptionLabel } from "./utils/proxyFormat";
 import {
   BookShieldIcon,
   CheckIcon,
@@ -172,7 +173,12 @@ export default function App() {
   const [report, setReport] = useState<CheckReport | null>(null);
   const [checking, setChecking] = useState(false);
   const [launchingBrowser, setLaunchingBrowser] = useState(false);
+  const [switchingContext, setSwitchingContext] = useState(false);
+  const [profileLockBusy, setProfileLockBusy] = useState<
+    "focus" | "restart" | null
+  >(null);
   const [topError, setTopError] = useState<HumanizedError | null>(null);
+  const [envChangeNotice, setEnvChangeNotice] = useState<string | null>(null);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
   const [backupRecoveredNotice, setBackupRecoveredNotice] = useState(false);
   const [diagCopied, setDiagCopied] = useState(false);
@@ -387,9 +393,14 @@ export default function App() {
     }
   };
 
+  const globalOpBusy =
+    launchingBrowser || switchingContext || profileLockBusy !== null;
+
   const handleQuickSwitchProxy = async (newId: string) => {
-    if (!newId || newId === activeProxyId) return;
+    if (!newId || newId === activeProxyId || globalOpBusy) return;
+    setSwitchingContext(true);
     setTopError(null);
+    setEnvChangeNotice(null);
     try {
       await api.setActiveProxy(newId);
       setActiveProxyId(newId);
@@ -397,6 +408,8 @@ export default function App() {
       await triggerChecks();
     } catch (err) {
       setTopError(normalizeError(err));
+    } finally {
+      setSwitchingContext(false);
     }
   };
 
@@ -419,7 +432,8 @@ export default function App() {
   };
 
   const handleSwitchBrowserEnv = async (envId: string) => {
-    if (!envId || envId === activeBrowserEnvId) return;
+    if (!envId || envId === activeBrowserEnvId || globalOpBusy) return;
+    setSwitchingContext(true);
     setTopError(null);
     try {
       const res = await api.setActiveBrowserEnv(envId);
@@ -431,6 +445,40 @@ export default function App() {
       showToast(`已切换至独立浏览器环境：${envName}`);
     } catch (err) {
       setTopError(normalizeError(err));
+    } finally {
+      setSwitchingContext(false);
+    }
+  };
+
+  const applyLaunchOutcome = async (
+    outcome: Awaited<ReturnType<typeof api.launchBrowser>>,
+  ) => {
+    if (outcome.outcome === "launched") {
+      const bName =
+        outcome.browser.kind === "custom" ? "Brave (自定义路径)" : "Brave";
+      const curEnvName =
+        browserEnvs.find((e) => e.id === activeBrowserEnvId)?.name ??
+        "默认环境";
+      if (outcome.envNotice) {
+        setEnvChangeNotice(outcome.envNotice);
+      }
+      showToast(
+        outcome.recoveredExisting
+          ? `已无感唤起 ${bName} · ${curEnvName} 已有安全浏览器窗口（127.0.0.1:${outcome.forwarderPort}）`
+          : `已安全启动 ${bName} · ${curEnvName}（本地转发端口 127.0.0.1:${outcome.forwarderPort}）`,
+      );
+      await refreshFullState();
+    } else if (outcome.outcome === "braveMissing") {
+      setBraveGuideInfo(outcome.downloadInfo);
+    } else if (outcome.outcome === "needsWarningConfirm") {
+      setReport(outcome.report);
+      setRiskModalState({
+        mode: "non_critical_warn",
+        warnings: outcome.warnings,
+      });
+    } else if (outcome.outcome === "blocked") {
+      if (outcome.report) setReport(outcome.report);
+      setTopError(outcome.reason);
     }
   };
 
@@ -438,6 +486,7 @@ export default function App() {
     force: boolean,
     allowWarnings?: boolean,
   ) => {
+    if (globalOpBusy) return;
     // 若未完成首次净化，先拦截并弹出首次必做净化窗
     if (!hasInitialPurified) {
       setShowPurifyModal(true);
@@ -448,32 +497,40 @@ export default function App() {
     setTopError(null);
     try {
       const outcome = await api.launchBrowser(force, allowWarnings);
-      if (outcome.outcome === "launched") {
-        const bName =
-          outcome.browser.kind === "custom" ? "Brave (自定义路径)" : "Brave";
-        const curEnvName =
-          browserEnvs.find((e) => e.id === activeBrowserEnvId)?.name ??
-          "默认环境";
-        showToast(
-          `已安全启动 ${bName} · ${curEnvName}（本地转发端口 127.0.0.1:${outcome.forwarderPort}）`,
-        );
-        await refreshFullState();
-      } else if (outcome.outcome === "braveMissing") {
-        setBraveGuideInfo(outcome.downloadInfo);
-      } else if (outcome.outcome === "needsWarningConfirm") {
-        setReport(outcome.report);
-        setRiskModalState({
-          mode: "non_critical_warn",
-          warnings: outcome.warnings,
-        });
-      } else if (outcome.outcome === "blocked") {
-        if (outcome.report) setReport(outcome.report);
-        setTopError(outcome.reason);
-      }
+      await applyLaunchOutcome(outcome);
     } catch (err) {
       setTopError(normalizeError(err));
     } finally {
       setLaunchingBrowser(false);
+    }
+  };
+
+  const handleFocusIsolatedBrowser = async () => {
+    if (globalOpBusy) return;
+    setProfileLockBusy("focus");
+    try {
+      const msg = await api.focusIsolatedBrowser();
+      setTopError(null);
+      showToast(msg);
+      await refreshFullState();
+    } catch (err) {
+      setTopError(normalizeError(err));
+    } finally {
+      setProfileLockBusy(null);
+    }
+  };
+
+  const handleRestartIsolatedBrowser = async () => {
+    if (globalOpBusy) return;
+    setProfileLockBusy("restart");
+    try {
+      const outcome = await api.restartIsolatedBrowser(false, true);
+      setTopError(null);
+      await applyLaunchOutcome(outcome);
+    } catch (err) {
+      setTopError(normalizeError(err));
+    } finally {
+      setProfileLockBusy(null);
     }
   };
 
@@ -565,14 +622,24 @@ export default function App() {
         subHint: "请先添加并保存真实 SOCKS5 代理配置",
       };
     }
-    if (checking || launchingBrowser || browserState === "launching") {
+    if (
+      checking ||
+      launchingBrowser ||
+      profileLockBusy !== null ||
+      browserState === "launching"
+    ) {
       return {
         disabled: true,
         mode: "busy" as const,
-        label: launchingBrowser
-          ? "正在执行启动前安全预检..."
-          : "正在执行五项检测...",
-        subHint: "请等待安全检测完成后自动启动 Brave",
+        label:
+          profileLockBusy === "restart"
+            ? "正在关闭此隔离实例并重启..."
+            : profileLockBusy === "focus"
+              ? "正在唤起已有安全浏览器窗口..."
+              : launchingBrowser
+                ? "正在执行启动前安全预检..."
+                : "正在执行五项检测...",
+        subHint: "请等待当前操作完成后自动完成安全启动",
       };
     }
     if (hasKnownCriticalRed) {
@@ -597,6 +664,7 @@ export default function App() {
     activeProxy,
     checking,
     launchingBrowser,
+    profileLockBusy,
     hasKnownCriticalRed,
   ]);
 
@@ -693,15 +761,18 @@ export default function App() {
               <select
                 className="proxy-select"
                 value={activeProxyId ?? ""}
+                title={
+                  activeProxy ? formatProxyOptionLabel(activeProxy) : "未配置代理节点"
+                }
                 onChange={(e) => void handleQuickSwitchProxy(e.target.value)}
-                disabled={proxies.length === 0}
+                disabled={proxies.length === 0 || globalOpBusy}
               >
                 {proxies.length === 0 ? (
                   <option value="">未配置代理节点</option>
                 ) : (
                   proxies.map((p) => (
                     <option key={p.id} value={p.id}>
-                      {p.name} ({p.host}:{p.port})
+                      {formatProxyOptionLabel(p)}
                     </option>
                   ))
                 )}
@@ -792,6 +863,7 @@ export default function App() {
                 className={`btn btn-tool btn-purify tooltip-anchor ${
                   !hasInitialPurified ? "btn-purify-attention" : ""
                 }`}
+                disabled={globalOpBusy}
                 data-tooltip="换号或首次安装前点我，清空本地残余痕迹"
                 onClick={() => setShowPurifyModal(true)}
               >
@@ -851,12 +923,29 @@ export default function App() {
           </div>
         )}
 
+        {/* 隔离环境切换代理/地区防风控对齐提示 */}
+        {envChangeNotice && (
+          <div className="info-banner">
+            <span>{envChangeNotice}</span>
+            <button
+              type="button"
+              className="btn-icon-close"
+              onClick={() => setEnvChangeNotice(null)}
+            >
+              ×
+            </button>
+          </div>
+        )}
+
         {/* 顶层操作报错横幅 */}
         {topError && (
           <ErrorBanner
             error={topError}
             onDismiss={() => setTopError(null)}
             onOpenBraveGuide={() => void openBraveGuideModal()}
+            profileLockBusy={profileLockBusy}
+            onFocusIsolatedBrowser={() => void handleFocusIsolatedBrowser()}
+            onRestartIsolatedBrowser={() => void handleRestartIsolatedBrowser()}
           />
         )}
 
@@ -910,6 +999,7 @@ export default function App() {
                 className={`btn btn-tool btn-repair tooltip-anchor ${
                   hasAnyFailureRed ? "btn-repair-urgent" : ""
                 }`}
+                disabled={globalOpBusy}
                 data-tooltip="微信断连、国内网页打不开时点我恢复"
                 onClick={() => setShowRepairModal(true)}
               >
@@ -929,7 +1019,7 @@ export default function App() {
                 <button
                   type="button"
                   className="btn btn-tool btn-secondary btn-recheck"
-                  disabled={!activeProxy}
+                  disabled={!activeProxy || globalOpBusy}
                   onClick={() => void triggerChecks()}
                 >
                   <RefreshIcon size={14} />
@@ -1027,7 +1117,7 @@ export default function App() {
                 <select
                   className="env-select"
                   value={activeBrowserEnvId}
-                  disabled={browserState === "running" || launchingBrowser}
+                  disabled={browserState === "running" || globalOpBusy}
                   title="切换不同 Claude 账号专属的 Brave 独立沙盒目录（Cookie 与本地缓存完全物理隔离）"
                   onChange={(e) => {
                     const val = e.target.value;

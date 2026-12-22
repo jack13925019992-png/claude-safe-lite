@@ -218,6 +218,10 @@ impl Logger {
             }
         }
 
+        // 第三层：统一剥离卡密/授权码/Token 与本机绝对路径中的真实用户名
+        text = crate::diagnostics::redact_sensitive_tokens(&text);
+        text = crate::diagnostics::sanitize_local_paths(&text);
+
         text
     }
 
@@ -415,7 +419,7 @@ impl Logger {
 }
 
 /// 扫描文本中的内联协议凭据（如 `socks5://user:pass@host:port`），自动脱敏用户名与密码
-fn redact_inline_url_credentials(input: &str) -> String {
+pub fn redact_inline_url_credentials(input: &str) -> String {
     const SCHEMES: &[&str] = &["socks5://", "socks5h://", "http://", "https://"];
     let mut result = String::with_capacity(input.len());
     let mut rest = input;

@@ -9,6 +9,9 @@ interface ErrorBannerProps {
   actionLabel?: string;
   onAction?: () => void;
   onOpenBraveGuide?: () => void;
+  profileLockBusy?: "focus" | "restart" | null;
+  onFocusIsolatedBrowser?: () => void;
+  onRestartIsolatedBrowser?: () => void;
 }
 
 export function ErrorBanner({
@@ -18,11 +21,16 @@ export function ErrorBanner({
   actionLabel,
   onAction,
   onOpenBraveGuide,
+  profileLockBusy = null,
+  onFocusIsolatedBrowser,
+  onRestartIsolatedBrowser,
 }: ErrorBannerProps) {
   const [expanded, setExpanded] = useState(false);
 
   const isBrowserMissing =
     error.code === "BRAVE_NOT_FOUND" || error.code === "BROWSER_NOT_FOUND";
+  const isProfileLocked = error.code === "PROFILE_LOCKED";
+  const lockActionDisabled = profileLockBusy !== null;
 
   return (
     <div className={`human-error-box ${variant}`}>
@@ -34,6 +42,28 @@ export function ErrorBanner({
           <span>{error.userMessage}</span>
         </div>
         <div className="human-error-actions">
+          {isProfileLocked && onFocusIsolatedBrowser && (
+            <button
+              type="button"
+              className="btn btn-sm btn-apple-subtle"
+              disabled={lockActionDisabled}
+              onClick={onFocusIsolatedBrowser}
+            >
+              {profileLockBusy === "focus" ? "正在唤起..." : "唤起已有窗口"}
+            </button>
+          )}
+          {isProfileLocked && onRestartIsolatedBrowser && (
+            <button
+              type="button"
+              className="btn btn-sm btn-danger-solid"
+              disabled={lockActionDisabled}
+              onClick={onRestartIsolatedBrowser}
+            >
+              {profileLockBusy === "restart"
+                ? "正在关闭并重启..."
+                : "关闭此隔离实例并重启"}
+            </button>
+          )}
           {isBrowserMissing && (
             <button
               type="button"

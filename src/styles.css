@@ -177,6 +177,9 @@ body,
   font-size: 12.5px;
   min-width: 175px;
   max-width: 248px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   outline: none;
   cursor: pointer;
   transition: border-color 0.15s ease;
@@ -580,8 +583,26 @@ body,
 .human-error-actions {
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
+  justify-content: flex-end;
   gap: 8px;
   flex-shrink: 0;
+}
+
+.btn-apple-subtle {
+  background: rgba(255, 255, 255, 0.08);
+  color: var(--text-main);
+  border: 1px solid rgba(255, 255, 255, 0.16);
+}
+
+.btn-apple-subtle:hover:not(:disabled) {
+  background: rgba(255, 255, 255, 0.14);
+  border-color: rgba(255, 255, 255, 0.26);
+}
+
+.btn-apple-subtle:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
 }
 
 .human-error-tech {

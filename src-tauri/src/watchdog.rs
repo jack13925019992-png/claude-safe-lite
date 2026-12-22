@@ -10,10 +10,11 @@
 //!    ③ 推送 Windows 原生告警通知与 `watchdog-alert` → ④ 进入 `Tripped` 锁定态并写入双日志；
 //! 4. 解锁闭环：锁定态下禁止启动（含禁止强制启动绕过），必须手动重新检测且关键项全绿无泄露方可解锁。
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use chrono::Local;
+use chrono::{Local, Utc};
 use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 
@@ -72,6 +73,8 @@ pub struct Watchdog {
     checker: Arc<Checker>,
     logger: Arc<Logger>,
     retry_delay: Duration,
+    /// Single-Flight 防重叠守卫，确保任何时刻最多只有一轮巡检探测在执行
+    probe_in_flight: Arc<AtomicBool>,
     state: Mutex<WatchdogInternalState>,
     state_listener: Mutex<Option<Arc<dyn Fn(CircuitBreakerSnapshot) + Send + Sync>>>,
     alert_listener: Mutex<Option<Arc<dyn Fn(WatchdogAlertPayload) + Send + Sync>>>,
@@ -107,6 +110,7 @@ impl Watchdog {
             checker,
             logger,
             retry_delay,
+            probe_in_flight: Arc::new(AtomicBool::new(false)),
             state: Mutex::new(WatchdogInternalState {
                 locked: false,
                 reason: None,
@@ -206,10 +210,16 @@ impl Watchdog {
 
         let wd = self.clone();
         let suspect_notify = self.forwarder_mgr.upstream_suspect_notifier();
+        // 单轮巡检硬超时（兼容弱网 2~4s 延迟，同时杜绝探测卡死堆积）
+        let probe_hard_timeout = (self.checker.endpoints().item_timeout * 2)
+            .max(Duration::from_secs(6))
+            .min(Duration::from_secs(20));
 
         tokio::spawn(async move {
             let mut claude_warned = false;
+            let mut last_probe_completed_at: Option<Instant> = None;
             loop {
+                let wait_started_wall = Utc::now();
                 let woke_by_suspect = tokio::select! {
                     biased;
                     _ = cancel_token.cancelled() => {
@@ -227,17 +237,79 @@ impl Watchdog {
                     break;
                 }
 
+                // 1. 休眠唤醒（Sleep/Wake）防抖：若真实墙钟流逝远超巡检周期（如合盖休眠 > interval + 15s），
+                //    等待短暂防抖窗口让 Wi-Fi/网卡完成恢复，避免唤醒瞬间误判代理掉线熔断
+                let wall_elapsed_secs = (Utc::now() - wait_started_wall).num_seconds();
+                let sleep_threshold_secs = (interval.as_secs() as i64).saturating_add(15);
+                if interval >= Duration::from_secs(5) && wall_elapsed_secs > sleep_threshold_secs {
+                    wd.logger.info(
+                        LogKind::Check,
+                        format!(
+                            "检测到系统休眠唤醒（间隔 {}s > 预期 {}s），延迟 4s 等待网络恢复后再执行巡检",
+                            wall_elapsed_secs,
+                            interval.as_secs()
+                        ),
+                    );
+                    tokio::select! {
+                        biased;
+                        _ = cancel_token.cancelled() => break,
+                        _ = tokio::time::sleep(Duration::from_secs(4)) => {}
+                    }
+                    if cancel_token.is_cancelled() {
+                        break;
+                    }
+                }
+
+                // 2. 弱网防风暴节流：刚完成探测不足 2s 内收到的冗余 suspect 信号先短暂让步
                 if woke_by_suspect {
+                    if let Some(prev) = last_probe_completed_at {
+                        if interval >= Duration::from_secs(5) && prev.elapsed() < Duration::from_secs(2) {
+                            continue;
+                        }
+                    }
                     wd.logger.warn(
                         LogKind::Check,
                         "收到 Forwarder 连续上游握手失败信号，立即执行快速巡检探测",
                     );
                 }
 
-                let first_outcome = wd
-                    .checker
-                    .run_watchdog_probe(forwarder_port, &baseline_ip, baseline_country.as_deref())
-                    .await;
+                // 3. Single-Flight 防重叠执行守卫
+                if wd
+                    .probe_in_flight
+                    .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                    .is_err()
+                {
+                    continue;
+                }
+                struct InFlightReset(Arc<AtomicBool>);
+                impl Drop for InFlightReset {
+                    fn drop(&mut self) {
+                        self.0.store(false, Ordering::SeqCst);
+                    }
+                }
+                let _single_flight_guard = InFlightReset(wd.probe_in_flight.clone());
+
+                // 4. 校验转发器当前端口，若端口已停止则不再无意义误报
+                let effective_port = wd.forwarder_mgr.active_port().unwrap_or(forwarder_port);
+
+                let first_outcome = match tokio::time::timeout(
+                    probe_hard_timeout,
+                    wd.checker.run_watchdog_probe(
+                        effective_port,
+                        &baseline_ip,
+                        baseline_country.as_deref(),
+                    ),
+                )
+                .await
+                {
+                    Ok(res) => res,
+                    Err(_) => WatchdogProbeOutcome::TransientOrDisconnected {
+                        detail: format!(
+                            "单轮巡检探测超过 {}s 硬超时（弱网或节点无响应）",
+                            probe_hard_timeout.as_secs()
+                        ),
+                    },
+                };
 
                 if cancel_token.is_cancelled() {
                     break;
@@ -272,14 +344,24 @@ impl Watchdog {
                             break;
                         }
 
-                        let second_outcome = wd
-                            .checker
-                            .run_watchdog_probe(
-                                forwarder_port,
+                        let second_outcome = match tokio::time::timeout(
+                            probe_hard_timeout,
+                            wd.checker.run_watchdog_probe(
+                                effective_port,
                                 &baseline_ip,
                                 baseline_country.as_deref(),
-                            )
-                            .await;
+                            ),
+                        )
+                        .await
+                        {
+                            Ok(res) => res,
+                            Err(_) => WatchdogProbeOutcome::TransientOrDisconnected {
+                                detail: format!(
+                                    "复测巡检探测超过 {}s 硬超时",
+                                    probe_hard_timeout.as_secs()
+                                ),
+                            },
+                        };
 
                         if cancel_token.is_cancelled() {
                             break;
@@ -350,14 +432,24 @@ impl Watchdog {
                             break;
                         }
 
-                        let second_outcome = wd
-                            .checker
-                            .run_watchdog_probe(
-                                forwarder_port,
+                        let second_outcome = match tokio::time::timeout(
+                            probe_hard_timeout,
+                            wd.checker.run_watchdog_probe(
+                                effective_port,
                                 &baseline_ip,
                                 baseline_country.as_deref(),
-                            )
-                            .await;
+                            ),
+                        )
+                        .await
+                        {
+                            Ok(res) => res,
+                            Err(_) => WatchdogProbeOutcome::TransientOrDisconnected {
+                                detail: format!(
+                                    "复测巡检探测超过 {}s 硬超时",
+                                    probe_hard_timeout.as_secs()
+                                ),
+                            },
+                        };
 
                         if cancel_token.is_cancelled() {
                             break;
@@ -409,6 +501,7 @@ impl Watchdog {
                         }
                     }
                 }
+                last_probe_completed_at = Some(Instant::now());
             }
         });
     }

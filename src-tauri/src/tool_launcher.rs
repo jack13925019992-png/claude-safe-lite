@@ -223,14 +223,28 @@ fn resolve_claude_cli_command() -> Option<(OsString, Option<PathBuf>)> {
     }
 }
 
-/// 为子进程注入本地转发器 HTTP/HTTPS 代理环境变量（同时覆盖大小写）
-fn apply_proxy_env(cmd: &mut Command, proxy_env_val: &str, extra_path_dir: Option<&Path>) {
-    cmd.env("HTTP_PROXY", proxy_env_val)
-        .env("HTTPS_PROXY", proxy_env_val)
-        .env("NO_PROXY", "localhost,127.0.0.1")
-        .env("http_proxy", proxy_env_val)
-        .env("https_proxy", proxy_env_val)
-        .env("no_proxy", "localhost,127.0.0.1");
+/// 构造 Claude Code (CLI) 与桌面端需要注入的完整代理环境变量键值对（完整覆盖大小写与 `::1` 回环直连例外）
+pub fn build_cli_proxy_env_pairs(port: u16) -> Vec<(&'static str, String)> {
+    let http_val = format!("http://127.0.0.1:{}", port);
+    let all_val = format!("socks5h://127.0.0.1:{}", port);
+    let no_proxy_val = "127.0.0.1,localhost,::1".to_string();
+    vec![
+        ("HTTP_PROXY", http_val.clone()),
+        ("HTTPS_PROXY", http_val.clone()),
+        ("http_proxy", http_val.clone()),
+        ("https_proxy", http_val),
+        ("ALL_PROXY", all_val.clone()),
+        ("all_proxy", all_val),
+        ("NO_PROXY", no_proxy_val.clone()),
+        ("no_proxy", no_proxy_val),
+    ]
+}
+
+/// 为子进程注入本地转发器完整代理环境变量（同时覆盖大小写与 `ALL_PROXY`/`NO_PROXY`）
+fn apply_proxy_env(cmd: &mut Command, port: u16, extra_path_dir: Option<&Path>) {
+    for (k, v) in build_cli_proxy_env_pairs(port) {
+        cmd.env(k, v);
+    }
 
     let path_sep = if cfg!(windows) { ";" } else { ":" };
     let mut path_parts: Vec<OsString> = Vec::new();
@@ -322,7 +336,7 @@ pub async fn launch_claude_code_cli(
                 .arg("cmd.exe")
                 .arg("/k")
                 .arg(&cli_program);
-            apply_proxy_env(&mut wt_cmd, &proxy_env_val, extra_path_dir.as_deref());
+            apply_proxy_env(&mut wt_cmd, port, extra_path_dir.as_deref());
 
             match wt_cmd.spawn() {
                 Ok(c) => {
@@ -350,7 +364,7 @@ pub async fn launch_claude_code_cli(
                     .creation_flags(CREATE_NEW_CONSOLE)
                     .arg("/k")
                     .arg(&cli_program);
-                apply_proxy_env(&mut cmd_fallback, &proxy_env_val, extra_path_dir.as_deref());
+                apply_proxy_env(&mut cmd_fallback, port, extra_path_dir.as_deref());
 
                 cmd_fallback.spawn().map_err(|e| {
                     HumanizedError::new(
@@ -375,13 +389,14 @@ pub async fn launch_claude_code_cli(
         }
 
         let shell_line = format!(
-            "cd {} && export PATH=\"{}\" HTTP_PROXY={} HTTPS_PROXY={} http_proxy={} https_proxy={} ALL_PROXY='socks5h://127.0.0.1:{}' NO_PROXY='localhost,127.0.0.1' && clear && {}",
+            "cd {} && export PATH=\"{}\" HTTP_PROXY={} HTTPS_PROXY={} http_proxy={} https_proxy={} ALL_PROXY='socks5h://127.0.0.1:{}' all_proxy='socks5h://127.0.0.1:{}' NO_PROXY='127.0.0.1,localhost,::1' no_proxy='127.0.0.1,localhost,::1' && clear && {}",
             posix_single_quote(&workdir.to_string_lossy()),
             path_prefix.replace('"', "\\\""),
             posix_single_quote(&proxy_env_val),
             posix_single_quote(&proxy_env_val),
             posix_single_quote(&proxy_env_val),
             posix_single_quote(&proxy_env_val),
+            port,
             port,
             posix_single_quote(&cli_program.to_string_lossy()),
         );
@@ -414,7 +429,7 @@ pub async fn launch_claude_code_cli(
     let (mut child, term_label, is_detached_launcher) = {
         let mut cmd = Command::new("x-terminal-emulator");
         cmd.current_dir(&workdir).arg("-e").arg(&cli_program);
-        apply_proxy_env(&mut cmd, &proxy_env_val, extra_path_dir.as_deref());
+        apply_proxy_env(&mut cmd, port, extra_path_dir.as_deref());
         let spawned = cmd.spawn().map_err(|e| {
             HumanizedError::new(
                 "CLI_SPAWN_FAILED",
@@ -626,14 +641,13 @@ pub async fn launch_claude_desktop_app(
         .acquire_lease(upstream, LeaseOwner::ClaudeDesktop)
         .await?;
     let port = lease.port();
-    let http_proxy_env = format!("http://127.0.0.1:{}", port);
 
     let mut cmd = Command::new(&exe_path);
     cmd.arg(format!("--proxy-server=socks5://127.0.0.1:{}", port))
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    apply_proxy_env(&mut cmd, &http_proxy_env, None);
+    apply_proxy_env(&mut cmd, port, None);
 
     let mut child = cmd.spawn().map_err(|e| {
         let user_msg = if e.raw_os_error() == Some(-1058406399) {
@@ -1063,6 +1077,17 @@ fn execute_purify_environment_inner(
 
     let mut cleaned_items: Vec<String> = Vec::new();
     let mut warnings: Vec<String> = Vec::new();
+
+    // 1.5 安全回收全部已失活隔离 Profile 的残锁与 Chromium Singleton* 残留文件
+    let swept_locks = browser_launcher
+        .lock_manager()
+        .sweep_all_stale_locks(&sandbox_dir, Some(logger));
+    if swept_locks > 0 {
+        cleaned_items.push(format!(
+            "已安全回收 {} 个失活隔离目录的残留进程锁与 Singleton 锁文件",
+            swept_locks
+        ));
+    }
 
     // 2. 分级清理沙盒区（绝不触碰 config/ 永久配置区与任何日常浏览器）
     if options.clean_all_nodes_sandbox {
