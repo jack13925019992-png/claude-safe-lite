@@ -7,8 +7,9 @@ use tauri::{AppHandle, Emitter, Manager, State};
 
 use crate::browser_launcher::{
     check_brave_status as detect_brave_status, detect_browser,
-    get_brave_download_info as resolve_brave_download_info, resolve_browser_executable_path,
-    BraveDetectionStatus, BraveDownloadInfo, BrowserLifecycleState, DetectedBrowser,
+    get_brave_download_info as resolve_brave_download_info, map_country_to_iana_timezone,
+    resolve_browser_executable_path, BraveDetectionStatus, BraveDownloadInfo,
+    BrowserLifecycleState, DetectedBrowser,
 };
 use crate::checker::{CheckItemResult, CheckReport};
 use crate::constants::PREFLIGHT_CHECK_TIMEOUT_SECS;
@@ -17,16 +18,19 @@ use crate::human_errors::HumanizedError;
 use crate::license::LicenseStatusView;
 use crate::logger::{LogKind, LogLevel};
 use crate::network_repair::{execute_network_repair, NetworkRepairResult};
+use crate::process_lock::{CountrySwitchDecision, CountrySwitchPrompt, ProcessLockManager};
 use crate::proxy_store::{
-    AppSettings, BrowserProfileEnv, ParsedProxyDraft, ProxyView, SaveProxyInput, StoreError,
+    AppSettings, BrowserProfileEnv, ParsedProxyDraft, ProxyView, RecentWorkdirItem, SaveProxyInput,
+    StoreError,
 };
 use crate::tool_launcher::{
     execute_purify_environment, execute_reset_environment, launch_claude_code_cli,
     launch_claude_desktop_app, open_external_https_url, show_pick_brave_dialog,
     show_save_log_dialog, PurifyEnvOptions, PurifySummary, ResetEnvOptions, ResetSummary,
 };
+use crate::updater::{check_latest_release, UpdateCheckOutcome};
 use crate::watchdog::CircuitBreakerSnapshot;
-use crate::AppContext;
+use crate::{apply_window_theme, AppContext};
 
 pub const EVENT_CHECK_PROGRESS: &str = "check-progress";
 pub const EVENT_BROWSER_STATE: &str = "browser-state";
@@ -35,19 +39,39 @@ pub const EVENT_CIRCUIT_BREAKER_STATE: &str = "circuit-breaker-state";
 pub const EVENT_WATCHDOG_ALERT: &str = "watchdog-alert";
 pub const EVENT_WINDOW_CLOSE_REQUESTED: &str = "window-close-requested";
 pub const EVENT_LICENSE_STATE: &str = "license-state";
+pub const EVENT_SYSTEM_THEME_CHANGED: &str = "system-theme-changed";
+pub const EVENT_UPDATE_AVAILABLE: &str = "update-available";
+pub const EVENT_TRAY_ACTION: &str = "tray-action";
+pub const EVENT_TRAY_EXIT_REQUESTED: &str = "tray-exit-requested";
+pub const EVENT_CLI_DRAG_HOVER: &str = "cli-drag-hover";
+pub const EVENT_CLI_DRAG_LEAVE: &str = "cli-drag-leave";
+pub const EVENT_CLI_DRAG_DROP: &str = "cli-drag-drop";
+
+/// 原生文件夹拖拽事件载荷
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CliDragDropPayload {
+    pub resolved_dir: String,
+    pub was_file: bool,
+}
 
 /// 首屏聚合全局状态响应
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppFullStateResponse {
+    pub app_version: String,
     pub license: LicenseStatusView,
     pub proxies: Vec<ProxyView>,
     pub active_proxy_id: Option<String>,
     pub settings: AppSettings,
+    pub system_is_dark: bool,
+    pub started_silently: bool,
     pub has_initial_purified: bool,
     pub brave_status: BraveDetectionStatus,
     pub browser_envs: Vec<BrowserProfileEnv>,
     pub active_browser_env_id: String,
+    pub recent_cli_workdirs: Vec<RecentWorkdirItem>,
+    pub latest_update: Option<UpdateCheckOutcome>,
     pub browser_state: BrowserLifecycleState,
     pub running_proxy_id: Option<String>,
     pub running_browser_env_id: Option<String>,
@@ -96,6 +120,11 @@ pub enum LaunchBrowserResponse {
     NeedsWarningConfirm {
         warnings: Vec<CheckItemResult>,
         report: CheckReport,
+    },
+    #[serde(rename_all = "camelCase")]
+    NeedsCountrySwitchConfirm {
+        prompt: CountrySwitchPrompt,
+        report: Option<CheckReport>,
     },
     #[serde(rename_all = "camelCase")]
     BraveMissing {
@@ -165,13 +194,20 @@ fn map_store_err(err: StoreError, ctx: &AppContext) -> HumanizedError {
 }
 
 #[tauri::command]
-pub fn get_app_state(ctx: State<'_, AppContext>) -> AppFullStateResponse {
+pub fn get_app_state(app: AppHandle, ctx: State<'_, AppContext>) -> AppFullStateResponse {
     let license = ctx.proxy_store.get_license_status();
     let (proxies, active_proxy_id) = ctx.proxy_store.list_proxies();
     let settings = ctx.proxy_store.get_settings();
     let has_initial_purified = ctx.proxy_store.has_initial_purified();
     let brave_status = detect_brave_status(settings.custom_browser_path.as_deref());
     let (browser_envs, active_browser_env_id) = ctx.proxy_store.list_browser_envs();
+    let recent_cli_workdirs = ctx.proxy_store.list_recent_cli_workdirs();
+    let latest_update = ctx.latest_update();
+    let system_is_dark = app
+        .get_webview_window("main")
+        .and_then(|w| w.theme().ok())
+        .map(|t| matches!(t, tauri::Theme::Dark))
+        .unwrap_or(true);
     let browser_state = if ctx.browser_launcher.is_running() {
         BrowserLifecycleState::Running
     } else {
@@ -179,14 +215,19 @@ pub fn get_app_state(ctx: State<'_, AppContext>) -> AppFullStateResponse {
     };
 
     AppFullStateResponse {
+        app_version: env!("CARGO_PKG_VERSION").to_string(),
         license,
         proxies,
         active_proxy_id,
         settings,
+        system_is_dark,
+        started_silently: ctx.started_silently,
         has_initial_purified,
         brave_status,
         browser_envs,
         active_browser_env_id,
+        recent_cli_workdirs,
+        latest_update,
         browser_state,
         running_proxy_id: ctx.browser_launcher.running_proxy_id(),
         running_browser_env_id: ctx.browser_launcher.running_env_id(),
@@ -325,23 +366,32 @@ pub fn update_settings(
         .update_settings(settings)
         .map_err(|e| map_store_err(e, &ctx))?;
 
-    // 实时同步更新 Watchdog 开关与周期（无论安全浏览器运行中还是后台转发器运行中）
+    // 实时同步原生窗口标题栏外观（macOS 交通灯标题栏 & Windows 原生标题栏）
+    if let Some(main_win) = app.get_webview_window("main") {
+        let _ = apply_window_theme(&main_win, saved.theme_mode);
+    }
+
+    // 仅在安全模式开关或巡检周期发生变更，或开启安全模式但尚未启动巡检时同步 Watchdog（切换主题等无关项零打扰）
+    let watchdog_cfg_changed = prev.safe_mode_enabled != saved.safe_mode_enabled
+        || prev.watchdog_interval_sec != saved.watchdog_interval_sec;
     if saved.safe_mode_enabled {
-        if let ForwarderStateSnapshot::Running { port, .. } = ctx.forwarder_mgr.snapshot() {
-            if let Some(rep) = ctx.checker.latest_report() {
-                if rep.critical_all_green() {
-                    if let Some(ip) = rep.exit_ip {
-                        ctx.watchdog.start_monitoring(
-                            port,
-                            ip,
-                            rep.country_code,
-                            Duration::from_secs(saved.watchdog_interval_sec),
-                        );
+        if watchdog_cfg_changed || !ctx.watchdog.snapshot().monitoring_active {
+            if let ForwarderStateSnapshot::Running { port, .. } = ctx.forwarder_mgr.snapshot() {
+                if let Some(rep) = ctx.checker.latest_report() {
+                    if rep.critical_all_green() {
+                        if let Some(ip) = rep.exit_ip {
+                            ctx.watchdog.start_monitoring(
+                                port,
+                                ip,
+                                rep.country_code,
+                                Duration::from_secs(saved.watchdog_interval_sec),
+                            );
+                        }
                     }
                 }
             }
         }
-    } else {
+    } else if watchdog_cfg_changed {
         ctx.watchdog.stop_monitoring();
     }
 
@@ -578,6 +628,7 @@ pub fn cancel_checks(ctx: State<'_, AppContext>) {
 async fn launch_browser_core(
     force: bool,
     allow_warnings: Option<bool>,
+    allow_country_switch: Option<bool>,
     allow_auto_focus_existing: bool,
     app: &AppHandle,
     ctx: &AppContext,
@@ -643,10 +694,13 @@ async fn launch_browser_core(
         })?;
     let mut baseline_ip: Option<String> = None;
     let mut baseline_country: Option<String> = None;
+    let mut baseline_country_display: Option<String> = None;
+    let mut preflight_report_opt: Option<CheckReport> = None;
 
     if !force {
-        // 检查是否刚刚通过了预检且用户点击了黄灯风险确认弹窗（allow_warnings == Some(true)）
-        let reusable_report = if allow_warnings == Some(true) {
+        // 检查是否刚刚通过了预检且用户点击了黄灯风险确认弹窗或防串号跨地区确认弹窗
+        let reusable_report = if allow_warnings == Some(true) || allow_country_switch == Some(true)
+        {
             ctx.checker
                 .latest_report()
                 .filter(|r| r.proxy_id == upstream.id && r.critical_all_green())
@@ -717,6 +771,8 @@ async fn launch_browser_core(
 
         baseline_ip = report.exit_ip.clone();
         baseline_country = report.country_code.clone();
+        baseline_country_display = report.country_display.clone();
+        preflight_report_opt = Some(report);
     } else {
         // 强制启动记录写入 launch.log（需求 4.4 第 174 行）
         ctx.logger.log(
@@ -731,26 +787,53 @@ async fn launch_browser_core(
             if prev.proxy_id == upstream.id {
                 baseline_ip = prev.exit_ip;
                 baseline_country = prev.country_code;
+                baseline_country_display = prev.country_display;
             }
         }
     }
 
-    // 申请共享 Forwarder 租约并启动安全浏览器（注入匹配出口国家的 TZ 时区、--lang=en-US 与独立多账号环境目录）
+    // 申请共享 Forwarder 租约前，先执行「隔离环境 × 出口国家」防串号拦截比对
     let (envs, active_env_id) = ctx.proxy_store.list_browser_envs();
     let active_env_name = envs
         .iter()
         .find(|e| e.id == active_env_id)
         .map(|e| e.name.clone())
         .unwrap_or_else(|| "默认环境".to_string());
+    let profile_dir = ctx
+        .proxy_store
+        .profile_dir_for_env(&upstream.id, &active_env_id);
+
+    if allow_country_switch != Some(true) {
+        let target_tz = map_country_to_iana_timezone(baseline_country.as_deref());
+        if let CountrySwitchDecision::RequireConfirm(prompt) =
+            ProcessLockManager::evaluate_country_switch(
+                &profile_dir,
+                &active_env_name,
+                baseline_country.as_deref(),
+                baseline_country_display.as_deref(),
+                target_tz,
+                "en-US",
+            )
+        {
+            ctx.logger.warn(
+                LogKind::Launch,
+                format!(
+                    "[COUNTRY_SWITCH_GUARD] 检测到隔离环境「{}」出口国家变更 ({} -> {})，已拦截等待用户防串号确认",
+                    prompt.env_name, prompt.previous_country_code, prompt.current_country_code
+                ),
+            );
+            return Ok(LaunchBrowserResponse::NeedsCountrySwitchConfirm {
+                prompt,
+                report: preflight_report_opt,
+            });
+        }
+    }
 
     let lease = ctx
         .forwarder_mgr
         .acquire_lease(upstream.clone(), LeaseOwner::SafeBrowser)
         .await?;
     let forwarder_port = lease.port();
-    let profile_dir = ctx
-        .proxy_store
-        .profile_dir_for_env(&upstream.id, &active_env_id);
     let proxy_key = format!("{}@{}:{}", upstream.id, upstream.host, upstream.port);
 
     let launch_res = ctx.browser_launcher.launch_isolated_detailed(
@@ -809,11 +892,20 @@ async fn launch_browser_core(
 pub async fn launch_browser(
     force: bool,
     allow_warnings: Option<bool>,
+    allow_country_switch: Option<bool>,
     app: AppHandle,
     ctx: State<'_, AppContext>,
 ) -> Result<LaunchBrowserResponse, HumanizedError> {
     let _op_guard = acquire_op_guard(&ctx, "启动安全浏览器")?;
-    launch_browser_core(force, allow_warnings, true, &app, &ctx).await
+    launch_browser_core(
+        force,
+        allow_warnings,
+        allow_country_switch,
+        true,
+        &app,
+        &ctx,
+    )
+    .await
 }
 
 #[tauri::command]
@@ -858,6 +950,7 @@ pub async fn focus_isolated_browser(
 pub async fn restart_isolated_browser(
     force: Option<bool>,
     allow_warnings: Option<bool>,
+    allow_country_switch: Option<bool>,
     app: AppHandle,
     ctx: State<'_, AppContext>,
 ) -> Result<LaunchBrowserResponse, HumanizedError> {
@@ -899,7 +992,15 @@ pub async fn restart_isolated_browser(
     })??;
 
     // 确认隔离进程彻底退出并清锁后，直接重新拉起安全浏览器
-    launch_browser_core(force.unwrap_or(false), allow_warnings, false, &app, &ctx).await
+    launch_browser_core(
+        force.unwrap_or(false),
+        allow_warnings,
+        allow_country_switch,
+        false,
+        &app,
+        &ctx,
+    )
+    .await
 }
 
 #[tauri::command]
@@ -1011,7 +1112,64 @@ pub async fn launch_claude_code(
             )
         })?;
 
-    launch_claude_code_cli(workdir, upstream, &ctx.forwarder_mgr, &ctx.logger).await
+    let normalized_workdir = workdir
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string());
+
+    let msg = launch_claude_code_cli(
+        normalized_workdir.clone(),
+        upstream,
+        &ctx.forwarder_mgr,
+        &ctx.logger,
+    )
+    .await?;
+
+    // 启动成功后持久化最近使用的工作目录（自动去重、置顶并限制上限 5 条）
+    if let Some(ref dir) = normalized_workdir {
+        let _ = ctx.proxy_store.record_recent_cli_workdir(dir);
+    }
+
+    Ok(msg)
+}
+
+#[tauri::command]
+pub fn list_recent_cli_workdirs(ctx: State<'_, AppContext>) -> Vec<RecentWorkdirItem> {
+    ctx.proxy_store.list_recent_cli_workdirs()
+}
+
+#[tauri::command]
+pub fn remove_recent_cli_workdir(
+    path: String,
+    ctx: State<'_, AppContext>,
+) -> Result<Vec<RecentWorkdirItem>, HumanizedError> {
+    ctx.proxy_store
+        .remove_recent_cli_workdir(&path)
+        .map_err(|e| map_store_err(e, &ctx))
+}
+
+#[tauri::command]
+pub fn prune_missing_cli_workdirs(
+    ctx: State<'_, AppContext>,
+) -> Result<Vec<RecentWorkdirItem>, HumanizedError> {
+    ctx.proxy_store
+        .prune_missing_cli_workdirs()
+        .map_err(|e| map_store_err(e, &ctx))
+}
+
+#[tauri::command]
+pub async fn check_app_update(
+    app: AppHandle,
+    ctx: State<'_, AppContext>,
+) -> Result<UpdateCheckOutcome, HumanizedError> {
+    let port = ctx.forwarder_mgr.active_port();
+    let outcome = check_latest_release(port).await;
+    ctx.set_latest_update(outcome.clone());
+    if matches!(outcome, UpdateCheckOutcome::UpdateAvailable { .. }) {
+        let _ = app.emit(EVENT_UPDATE_AVAILABLE, &outcome);
+    }
+    Ok(outcome)
 }
 
 #[tauri::command]

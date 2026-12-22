@@ -876,6 +876,7 @@ pub struct ForwarderManager {
     /// 当上游连续失败达到阈值时唤醒 Watchdog
     upstream_suspect_notify: Arc<Notify>,
     /// 状态变更事件回调（供 Tauri 向前端广播 `forwarder-state`）
+    #[allow(clippy::type_complexity)]
     state_listener: Mutex<Option<Arc<dyn Fn(ForwarderStateSnapshot) + Send + Sync>>>,
 }
 

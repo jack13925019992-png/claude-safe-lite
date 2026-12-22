@@ -54,10 +54,51 @@ pub struct ProfileLockMetadata {
 #[serde(rename_all = "camelCase")]
 pub struct ProfileEnvMetadata {
     pub bound_proxy_key: String,
+    /// 向后兼容第一阶段字段（与 `last_country_code` 保持同步）
+    #[serde(default)]
     pub bound_region: Option<String>,
+    /// 上次成功启动时的出口国家 ISO 二字码（如 `SG`、`US`）
+    #[serde(default)]
+    pub last_country_code: Option<String>,
+    /// 上次成功启动时的可读出口地区名（如 `新加坡 (SG)`）
+    #[serde(default)]
+    pub last_region_name: Option<String>,
     pub bound_timezone: String,
     pub bound_lang: String,
     pub updated_at: String,
+}
+
+impl ProfileEnvMetadata {
+    /// 获取有效历史国家码（优先读取 `last_country_code`，兼容旧版 `bound_region`）
+    pub fn effective_country_code(&self) -> Option<String> {
+        self.last_country_code
+            .as_deref()
+            .or(self.bound_region.as_deref())
+            .map(|s| s.trim().to_ascii_uppercase())
+            .filter(|s| !s.is_empty())
+    }
+}
+
+/// 隔离环境跨地区切换防串号提示信息
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct CountrySwitchPrompt {
+    pub env_name: String,
+    pub previous_country_code: String,
+    pub previous_region_name: String,
+    pub current_country_code: String,
+    pub current_region_name: String,
+    pub target_timezone: String,
+    pub target_lang: String,
+}
+
+/// 启动前出口国家比对决策结果
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CountrySwitchDecision {
+    /// 首次启动、出口国家一致或暂无出口国家信息，直接无感放行
+    Allow,
+    /// 检测到同一隔离环境跨国家切换，需由用户二次确认以防串号风控
+    RequireConfirm(CountrySwitchPrompt),
 }
 
 /// 更换代理/地区时的防风控对齐检查结果
@@ -210,6 +251,65 @@ impl ProcessLockManager {
         cleaned
     }
 
+    /// 只读读取隔离目录的防风控国家/地区绑定元信息
+    pub fn read_env_metadata(user_data_dir: &Path) -> Option<ProfileEnvMetadata> {
+        let meta_path = user_data_dir.join(PROFILE_ENV_META_FILE_NAME);
+        fs::read_to_string(&meta_path)
+            .ok()
+            .and_then(|txt| serde_json::from_str::<ProfileEnvMetadata>(&txt).ok())
+    }
+
+    /// 启动前防串号国家比对（只读，不修改磁盘元数据）：
+    /// - 首次启动或无历史国家记录 → `Allow`
+    /// - 出口国家一致 → `Allow`
+    /// - 出口国家发生变更（如 `SG -> US`）→ `RequireConfirm(...)`
+    pub fn evaluate_country_switch(
+        user_data_dir: &Path,
+        env_name: &str,
+        current_country_code: Option<&str>,
+        current_region_name: Option<&str>,
+        target_timezone: &str,
+        target_lang: &str,
+    ) -> CountrySwitchDecision {
+        let Some(cur_code) = current_country_code
+            .map(|c| c.trim().to_ascii_uppercase())
+            .filter(|c| !c.is_empty())
+        else {
+            return CountrySwitchDecision::Allow;
+        };
+
+        let Some(prev) = Self::read_env_metadata(user_data_dir) else {
+            return CountrySwitchDecision::Allow;
+        };
+
+        let Some(prev_code) = prev.effective_country_code() else {
+            return CountrySwitchDecision::Allow;
+        };
+
+        if prev_code == cur_code {
+            return CountrySwitchDecision::Allow;
+        }
+
+        let prev_region = prev
+            .last_region_name
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| crate::checker::format_country_display(&prev_code));
+        let cur_region = current_region_name
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| crate::checker::format_country_display(&cur_code));
+
+        CountrySwitchDecision::RequireConfirm(CountrySwitchPrompt {
+            env_name: env_name.to_string(),
+            previous_country_code: prev_code,
+            previous_region_name: prev_region,
+            current_country_code: cur_code,
+            current_region_name: cur_region,
+            target_timezone: target_timezone.to_string(),
+            target_lang: target_lang.to_string(),
+        })
+    }
+
     /// 读取并检查隔离目录的防风控代理/地区/时区绑定元信息，并自动写入最新对齐配置
     pub fn sync_env_binding_metadata(
         user_data_dir: &Path,
@@ -220,13 +320,14 @@ impl ProcessLockManager {
         logger: Option<&Logger>,
     ) -> EnvAlignmentNotice {
         let meta_path = user_data_dir.join(PROFILE_ENV_META_FILE_NAME);
-        let prev = fs::read_to_string(&meta_path)
-            .ok()
-            .and_then(|txt| serde_json::from_str::<ProfileEnvMetadata>(&txt).ok());
+        let prev = Self::read_env_metadata(user_data_dir);
 
         let normalized_region = region
             .map(|r| r.trim().to_ascii_uppercase())
             .filter(|r| !r.is_empty());
+        let region_display_name = normalized_region
+            .as_deref()
+            .map(crate::checker::format_country_display);
 
         let mut notice = EnvAlignmentNotice {
             changed: false,
@@ -234,8 +335,9 @@ impl ProcessLockManager {
         };
 
         if let Some(old) = prev {
+            let old_code = old.effective_country_code();
             let proxy_changed = old.bound_proxy_key != proxy_key;
-            let region_changed = match (&old.bound_region, &normalized_region) {
+            let region_changed = match (&old_code, &normalized_region) {
                 (Some(a), Some(b)) => a != b,
                 _ => false,
             };
@@ -243,7 +345,7 @@ impl ProcessLockManager {
 
             if proxy_changed || region_changed || tz_changed {
                 notice.changed = true;
-                let region_desc = match (&old.bound_region, &normalized_region) {
+                let region_desc = match (&old_code, &normalized_region) {
                     (Some(a), Some(b)) if a != b => format!("地区 {} → {}", a, b),
                     (_, Some(b)) => format!("地区 {}", b),
                     _ => format!("时区 {} → {}", old.bound_timezone, timezone),
@@ -261,7 +363,9 @@ impl ProcessLockManager {
 
         let next = ProfileEnvMetadata {
             bound_proxy_key: proxy_key.to_string(),
-            bound_region: normalized_region,
+            bound_region: normalized_region.clone(),
+            last_country_code: normalized_region,
+            last_region_name: region_display_name,
             bound_timezone: timezone.to_string(),
             bound_lang: lang.to_string(),
             updated_at: Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),

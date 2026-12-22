@@ -61,3 +61,33 @@
 8. **全链路统一脱敏与 UI 防重复拼接**：
    - 所有日志、界面报错技术细节（`HumanizedError`）和「复制诊断信息」必须统一经由 `sanitize_diagnostic` 过滤：剥离 `user:pass@` 代理账密、掩码卡密/授权码/Bearer/API Token，并将绝对路径中的本机真实用户名替换为 `~` 或 `<USER>`。
    - 顶部代理选择器统一走 `formatProxyOptionLabel()`，代理名已含主机 IP 时严禁重复拼接第二次 IP。
+
+
+---
+
+## 四、第二阶段产品体验与防封能力升级避坑沉淀（2026-12-22）
+
+### 1. 双端浅深色零白屏闪烁（Zero FOUC）与原生标题栏同步
+- **窗口可见性门控 + 双端同步着色**：仅靠 React `useEffect` 在挂载后切换主题，必然在 WebView 初始化阶段闪现一帧白屏或错误色系。正确方案是三重同步：
+  1. `tauri.conf.json` 主窗口默认配置 `"visible": false`；
+  2. Rust `setup()` 同步读取 `config.json` 的 `themeMode`，先调用 `window.set_theme(Option<Theme>)` 同步 macOS 交通灯标题栏与 Windows 原生标题栏（`System` 传 `None` 跟随 OS），并同步调用 `window.set_background_color(...)` 将原生底层画布底色对齐 `#0b0d11`（深色）或 `#f5f5f7`（浅色），随后非静默模式下再 `window.show()`；
+  3. `index.html` `<head>` 内嵌 0ms 同步脚本读取 `localStorage` 主题提示与 `matchMedia("(prefers-color-scheme: dark)")`，在首帧 CSS 解析前即写入 `data-theme` 与 `colorScheme`。
+- **禁止粗暴反色与硬编码深色残留**：浅色模式必须维护独立语义化 Token（画布 `#f5f5f7`、纯白卡片 `#ffffff`、极浅语义底 + 高对比度深色语义文字，而非把深色文字直接变灰），并同时监听后端 `WindowEvent::ThemeChanged` 与前端 `matchMedia` 变更事件，实现「跟随系统」无需重启无感切换。
+
+### 2. macOS 托盘 Template 图标、开机静默自启与退出口径防僵尸锁
+- **macOS 菜单栏 Template 规范**：macOS 深浅菜单栏与壁纸着色动态变化，彩色小圆点在浅色或深色菜单栏易糊成一团。必须绘制纯黑 Alpha 通道矢量轮廓图（RGB=0,0,0）并显式开启 `icon_as_template(true)` / `set_icon_as_template(true)`，由系统自动反色；Windows 则维持高清晰彩色多态图标与明确 tooltip。
+- **开机静默自启防开发态污染**：双端开机自启（Windows `HKCU\...\Run` 与 macOS `~/Library/LaunchAgents/*.plist`）统一注入 `--silent` 启动参数（解析同时兼容 `--minimized`），命中静默标记时跳过 `window.show()` 仅后台拉起本地转发与托盘常驻。同时必须在写入系统启动项前校验 `cfg!(debug_assertions)` 与 `target/debug` 路径，严防开发调试构建写入开发者本机启动项造成污染。
+- **托盘退出与第一阶段锁模型协同**：点击托盘「退出客户端」严禁直接跳过检查或遗留残锁。必须通过 `has_managed_isolated_browser_running()`（内存托管会话 + `ProcessLockManager::has_verified_active_process` 双重校验）判断是否存在存活隔离 Brave：存活时唤起温和确认框防误中断转发，确认后统一经由 `graceful_shutdown_all()` 优雅终止进程树、调用 `sweep_all_stale_locks` 清锁并释放转发器，绝不产生僵尸锁。
+
+### 3. WebView 原生路径拖拽（避免 `File.path` 沙箱限制）
+- **切勿依赖前端浏览器 `ondrop`**：Tauri 2 WebView 出于安全策略不会向 JS `DataTransfer.files` 暴露真实本机绝对路径，且前端无法安全区分路径是文件还是文件夹。
+- **Rust 原生 `WindowEvent::DragDrop` 方案**：在 `tauri.conf.json` 显式声明 `"dragDropEnabled": true`，于后端 `on_window_event` 拦截 `DragDropEvent::{Enter, Over, Drop, Leave}`，在 `Drop` 时直接利用 `std::path::Path::is_file()` 自动为文件提取 `parent()` 父目录，再将规范化后的绝对目录路径通过事件推送给前端填入，兼顾 Windows 与 macOS 双端路径语义。
+
+### 4. 防串号国家绑定策略与轻量更新检查容错红线
+- **隔离环境国家绑定必须落在 `userDataDir` 元数据且“启动前只读拦截、确认后原子回写”**：在 `<userDataDir>/.csl-env-meta.json` 持久化 `lastCountryCode` 与 `lastRegionName`（兼容读取旧字段 `boundRegion`）。启动安全浏览器前只读调用 `evaluate_country_switch` 比对当前出口国家：首次或同国无感放行，跨国（如 `SG -> US`）则拦截并返回 `NeedsCountrySwitchConfirm`；用户取消不写任何状态，用户确认后再重新对齐 `TZ` 时区与 `Preferences` 语言并原子更新绑定国家，杜绝误切换节点导致的串号风控。
+- **更新检查 0 新增依赖与静默失败红线**：直接复用已有 `reqwest` 请求 GitHub Releases API（6 秒硬超时、启动延迟 5 秒异步执行），任何断网、超时、HTTP 403/429 限流或非法 JSON 必须 100% 降级为 `Unavailable` 静默吞掉，绝不阻塞启动或弹出报错打扰用户；Tauri 2 `async` 命令携带 `State<'_, T>` 时必须返回 `Result<T, E>` 以满足宏生命周期约束。
+
+### 5. 同步 Tauri 命令在 macOS 主线程调用 `tokio::spawn` 引发 `SIGABRT` 闪退事故复盘（2026-12-22）
+- **事故现场**：用户在检测全绿后于主界面切换浅/深色或保存设置（调用同步 `#[tauri::command] pub fn update_settings`）瞬间客户端直接 `Abort trap: 6 (SIGABRT)` 闪退并弹出系统崩溃框。
+- **根因**：Tauri 同步命令执行在 WebKit/OS 主线程（`com.apple.main-thread`），该线程**未进入 Tokio Reactor 上下文**；`update_settings` 内部同步调用 `watchdog.start_monitoring()` → 其内部裸调 `tokio::spawn(...)` 立刻触发 `there is no reactor running` panic；又因 `Cargo.toml` 启用 `panic = "abort"`，panic 直接升级为 `SIGABRT` 崩溃。
+- **铁律**：所有可能从同步命令或非 Tokio 线程调用的后台协程派发（`Watchdog::start_monitoring`、`BrowserLauncher::launch_isolated_detailed` 等），**严禁裸写 `tokio::spawn`**，必须统一改为 `if let Ok(h) = tokio::runtime::Handle::try_current() { h.spawn(fut); } else { tauri::async_runtime::spawn(fut); }`；并且 `update_settings` 仅在安全模式开关或巡检周期真实变更时才调整 Watchdog，切换主题零打扰后台巡检。

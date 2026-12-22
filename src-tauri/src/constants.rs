@@ -101,3 +101,14 @@ pub const DOMESTIC_CONNECTIVITY_ENDPOINTS: &[&str] = &[
 pub const DNS_LEAK_EDNS_DOMAIN_SUFFIX: &str = "edns.ip-api.com";
 /// 本机直连常见境内公共/运营商 DNS 所在地区码（代理指向海外但递归 DNS 仍在境内时判定为 DNS 泄露）
 pub const LOCAL_ISP_DNS_COUNTRY_CODES: &[&str] = &["CN"];
+
+/// 轻量静默版本更新检查接口（GitHub Releases Latest API，支持后续无痛切换自建轻量 JSON 清单）
+pub const GITHUB_LATEST_RELEASE_API_URL: &str =
+    "https://api.github.com/repos/jack13925019992-png/claude-safe-lite/releases/latest";
+pub const GITHUB_RELEASES_PAGE_URL: &str =
+    "https://github.com/jack13925019992-png/claude-safe-lite/releases";
+pub const UPDATE_CHECK_DELAY_SECS: u64 = 5;
+pub const UPDATE_CHECK_TIMEOUT_SECS: u64 = 6;
+
+/// Claude Code (CLI) 最近工作目录持久化数量上限
+pub const RECENT_CLI_WORKDIRS_LIMIT: usize = 5;

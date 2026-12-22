@@ -76,8 +76,11 @@ pub struct Watchdog {
     /// Single-Flight 防重叠守卫，确保任何时刻最多只有一轮巡检探测在执行
     probe_in_flight: Arc<AtomicBool>,
     state: Mutex<WatchdogInternalState>,
+    #[allow(clippy::type_complexity)]
     state_listener: Mutex<Option<Arc<dyn Fn(CircuitBreakerSnapshot) + Send + Sync>>>,
+    #[allow(clippy::type_complexity)]
     alert_listener: Mutex<Option<Arc<dyn Fn(WatchdogAlertPayload) + Send + Sync>>>,
+    #[allow(clippy::type_complexity)]
     warning_listener: Mutex<Option<Arc<dyn Fn(String, String) + Send + Sync>>>,
 }
 
@@ -215,7 +218,7 @@ impl Watchdog {
             .max(Duration::from_secs(6))
             .min(Duration::from_secs(20));
 
-        tokio::spawn(async move {
+        let monitor_fut = async move {
             let mut claude_warned = false;
             let mut last_probe_completed_at: Option<Instant> = None;
             loop {
@@ -503,7 +506,15 @@ impl Watchdog {
                 }
                 last_probe_completed_at = Some(Instant::now());
             }
-        });
+        };
+
+        // 安全跨线程派发：当前线程有 Tokio Runtime 时直接复用，否则（如 Tauri 同步主线程命令）
+        // 交由 Tauri 全局异步运行时调度，彻底根治主线程无 Reactor 触发 SIGABRT 闪退。
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(monitor_fut);
+        } else {
+            tauri::async_runtime::spawn(monitor_fut);
+        }
     }
 
     fn mark_check_healthy(&self, current_ip: &str) {

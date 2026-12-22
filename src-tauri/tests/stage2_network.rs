@@ -212,7 +212,7 @@ async fn test_rfc1929_special_and_multibyte_password_and_domain_passthrough() {
     let pass = "密@码:P@ss/123#45%99!";
     assert_ne!(
         pass.chars().count(),
-        pass.as_bytes().len(),
+        pass.len(),
         "测试样本应包含多字节字符以验证 RFC1929 长度计算"
     );
 

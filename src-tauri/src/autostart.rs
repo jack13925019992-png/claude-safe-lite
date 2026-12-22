@@ -8,14 +8,98 @@
 use std::path::Path;
 
 pub const AUTOSTART_APP_KEY: &str = "ClaudeSafeLite";
+pub const SILENT_LAUNCH_ARG: &str = "--silent";
+pub const MINIMIZED_LAUNCH_ARG: &str = "--minimized";
 #[cfg(target_os = "macos")]
 const MACOS_LAUNCH_AGENT_LABEL: &str = "com.claudesafelite.app";
 
-/// 将开机自动启动状态同步写入当前操作系统用户启动项
+/// 解析命令行参数，判断是否以开机静默自启模式启动（兼容 `--silent` 与 `--minimized`）
+pub fn parse_silent_launch_flag<S: AsRef<str>>(args: &[S]) -> bool {
+    args.iter().any(|arg| {
+        let a = arg.as_ref().trim();
+        a.eq_ignore_ascii_case(SILENT_LAUNCH_ARG) || a.eq_ignore_ascii_case(MINIMIZED_LAUNCH_ARG)
+    })
+}
+
+/// 判断可执行文件路径是否属于开发调试构建（防止 `cargo run` / `tauri dev` 污染本机开机启动项）
+pub fn is_dev_executable_path(exe_path: &Path) -> bool {
+    let lower = exe_path.to_string_lossy().replace('\\', "/").to_ascii_lowercase();
+    lower.contains("/target/debug/")
+        || lower.contains("/src-tauri/target/")
+        || lower.contains("/deps/")
+}
+
+/// 构造 Windows HKCU Run 注册表启动命令（含双引号与 `--silent` 静默参数）
+pub fn build_windows_autostart_command(exe_path: &Path) -> String {
+    format!("\"{}\" {}", exe_path.to_string_lossy(), SILENT_LAUNCH_ARG)
+}
+
+/// 构造 macOS LaunchAgent plist 内容（携带 `--silent` 静默启动参数）
+pub fn build_macos_launch_agent_plist(label: &str, exe_path: &Path) -> String {
+    let escaped_exe = xml_escape_generic(&exe_path.to_string_lossy());
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>{label}</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>{exe}</string>
+        <string>{silent}</string>
+    </array>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>ProcessType</key>
+    <string>Interactive</string>
+</dict>
+</plist>
+"#,
+        label = label,
+        exe = escaped_exe,
+        silent = SILENT_LAUNCH_ARG
+    )
+}
+
+fn xml_escape_generic(input: &str) -> String {
+    input
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&apos;")
+}
+
+/// 将开机自动启动状态同步写入当前操作系统用户启动项（带开发环境防污染保护）
 pub fn apply_system_autostart(enabled: bool) -> Result<(), String> {
     let exe_path = std::env::current_exe()
         .map_err(|e| format!("无法获取当前程序可执行文件路径: {}", e))?;
+
+    // 开发调试环境保护：防止 dev 模式写入临时构建路径污染本机自启项（关闭时允许干净清理）
+    if enabled && (cfg!(debug_assertions) || is_dev_executable_path(&exe_path)) {
+        return Err(
+            "当前为开发调试模式，已拦截开机自启写入以防止污染本机启动项（请在正式安装版中开启）"
+                .to_string(),
+        );
+    }
+
     apply_autostart_for_path(enabled, &exe_path)
+}
+
+/// 启动自检用：仅在非开发态下静默对齐系统自启项可执行路径
+pub fn sync_system_autostart_on_boot(enabled: bool) {
+    if !enabled {
+        return;
+    }
+    if cfg!(debug_assertions) {
+        return;
+    }
+    if let Ok(exe_path) = std::env::current_exe() {
+        if !is_dev_executable_path(&exe_path) {
+            let _ = apply_autostart_for_path(true, &exe_path);
+        }
+    }
 }
 
 /// 面向指定可执行文件路径写入或移除开机启动项
@@ -101,8 +185,8 @@ pub fn apply_windows_hkcu_run(
             return Err(format!("打开 HKCU Run 注册表项失败 (Win32 Error: {})", rc));
         }
 
-        // 用双引号包裹完整路径，防止空格路径被截断
-        let quoted_cmd = format!("\"{}\"", exe_path.to_string_lossy());
+        // 用双引号包裹完整路径并附加 `--silent`，开机自启静默驻留托盘不弹窗打扰
+        let quoted_cmd = build_windows_autostart_command(exe_path);
         let data_wide: Vec<u16> = OsStr::new(&quoted_cmd)
             .encode_wide()
             .chain(std::iter::once(0))
@@ -272,16 +356,6 @@ fn macos_plist_path() -> Option<std::path::PathBuf> {
 }
 
 #[cfg(target_os = "macos")]
-fn xml_escape(input: &str) -> String {
-    input
-        .replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-        .replace('\'', "&apos;")
-}
-
-#[cfg(target_os = "macos")]
 fn apply_macos_launch_agent(enabled: bool, exe_path: &Path) -> Result<(), String> {
     let plist_path = macos_plist_path().ok_or_else(|| "无法定位用户主目录".to_string())?;
 
@@ -290,28 +364,7 @@ fn apply_macos_launch_agent(enabled: bool, exe_path: &Path) -> Result<(), String
             std::fs::create_dir_all(parent)
                 .map_err(|e| format!("创建 LaunchAgents 目录失败: {}", e))?;
         }
-        let escaped_exe = xml_escape(&exe_path.to_string_lossy());
-        let content = format!(
-            r#"<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-    <key>Label</key>
-    <string>{label}</string>
-    <key>ProgramArguments</key>
-    <array>
-        <string>{exe}</string>
-    </array>
-    <key>RunAtLoad</key>
-    <true/>
-    <key>ProcessType</key>
-    <string>Interactive</string>
-</dict>
-</plist>
-"#,
-            label = MACOS_LAUNCH_AGENT_LABEL,
-            exe = escaped_exe
-        );
+        let content = build_macos_launch_agent_plist(MACOS_LAUNCH_AGENT_LABEL, exe_path);
         std::fs::write(&plist_path, content)
             .map_err(|e| format!("写入 macOS LaunchAgent 启动项失败: {}", e))?;
         Ok(())
@@ -337,8 +390,9 @@ fn apply_linux_desktop_autostart(enabled: bool, exe_path: &Path) -> Result<(), S
             std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }
         let content = format!(
-            "[Desktop Entry]\nType=Application\nName=Claude Safe Lite\nExec=\"{}\"\nTerminal=false\n",
-            exe_path.to_string_lossy()
+            "[Desktop Entry]\nType=Application\nName=Claude Safe Lite\nExec=\"{}\" {}\nTerminal=false\n",
+            exe_path.to_string_lossy(),
+            SILENT_LAUNCH_ARG
         );
         std::fs::write(&desktop_path, content).map_err(|e| e.to_string())?;
     } else if desktop_path.exists() {

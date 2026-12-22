@@ -457,7 +457,7 @@ pub async fn activate_with_cloud(
 
     let norm_phone = normalize_phone(raw_phone);
     let digits = norm_phone.chars().filter(|c| c.is_ascii_digit()).count();
-    if digits < 6 || digits > 20 {
+    if !(6..=20).contains(&digits) {
         return Err(LicenseError::InvalidPhone);
     }
 

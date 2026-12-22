@@ -1,11 +1,29 @@
 <!doctype html>
-<html lang="zh-CN">
+<html lang="zh-CN" data-theme="dark">
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>Claude安全客户端</title>
+    <script>
+      (function () {
+        try {
+          var mode = localStorage.getItem("csl_theme_mode") || "system";
+          var prefersDark =
+            window.matchMedia &&
+            window.matchMedia("(prefers-color-scheme: dark)").matches;
+          var isDark = mode === "dark" || (mode === "system" && prefersDark);
+          var resolved = isDark ? "dark" : "light";
+          var root = document.documentElement;
+          root.setAttribute("data-theme", resolved);
+          root.style.colorScheme = resolved;
+          root.style.backgroundColor = isDark ? "#0b0d11" : "#f5f5f7";
+        } catch (_err) {
+          document.documentElement.setAttribute("data-theme", "dark");
+        }
+      })();
+    </script>
   </head>
-  <body class="bg-dark">
+  <body>
     <div id="root"></div>
     <script type="module" src="/src/main.tsx"></script>
   </body>

@@ -5,6 +5,7 @@ import type {
   BraveDetectionStatus,
   BraveDownloadInfo,
   CheckItemResult,
+  CountrySwitchPrompt,
   HumanizedError,
   LogKind,
   NetworkRepairResult,
@@ -12,11 +13,14 @@ import type {
   PurifyEnvOptions,
   PurifySummary,
   SaveProxyInput,
+  ThemeMode,
+  UpdateCheckOutcome,
   WatchdogAlertPayload,
 } from "../types";
 import { ErrorBanner } from "./ErrorBanner";
 import {
   AlertTriangleIcon,
+  ArrowUpRightIcon,
   BookShieldIcon,
   CheckIcon,
   DownloadIcon,
@@ -1002,18 +1006,28 @@ export function PurifyEnvModal({
 }
 
 // ============================================================================
-// 4. 应用设置弹窗（安全模式周期 30/45/60s + 自定义 Brave 路径）
+// 4. 应用设置弹窗（外观主题 / 托盘驻留 / 开机静默自启 / 安全巡检 / Brave 路径 / 版本更新）
 // ============================================================================
 
 export function SettingsModal({
   settings,
+  appVersion,
+  latestUpdate,
+  onUpdateChecked,
+  onPreviewTheme,
   onClose,
   onSaved,
 }: {
   settings: AppSettings;
+  appVersion: string;
+  latestUpdate: UpdateCheckOutcome | null;
+  onUpdateChecked: (outcome: UpdateCheckOutcome) => void;
+  onPreviewTheme: (mode: ThemeMode) => void;
   onClose: () => void;
   onSaved: (s: AppSettings) => void;
 }) {
+  const [themeMode, setThemeMode] = useState<ThemeMode>(settings.themeMode);
+  const [closeToTray, setCloseToTray] = useState(settings.closeToTray);
   const [safeMode, setSafeMode] = useState(settings.safeModeEnabled);
   const [autoStart, setAutoStart] = useState(settings.autoStartEnabled);
   const [intervalSec, setIntervalSec] = useState(settings.watchdogIntervalSec);
@@ -1022,7 +1036,15 @@ export function SettingsModal({
   );
   const [saving, setSaving] = useState(false);
   const [picking, setPicking] = useState(false);
+  const [checkingUpdate, setCheckingUpdate] = useState(false);
+  const [manualUpdateNote, setManualUpdateNote] = useState<string | null>(null);
   const [error, setError] = useState<HumanizedError | null>(null);
+
+  const handleCancel = () => {
+    // 取消时回滚预览外观，保持与持久化配置一致
+    onPreviewTheme(settings.themeMode);
+    onClose();
+  };
 
   const handlePickBrave = async () => {
     setPicking(true);
@@ -1041,11 +1063,35 @@ export function SettingsModal({
     }
   };
 
+  const handleManualCheckUpdate = async () => {
+    setCheckingUpdate(true);
+    setManualUpdateNote(null);
+    try {
+      const outcome = await api.checkAppUpdate();
+      onUpdateChecked(outcome);
+      if (outcome.status === "updateAvailable") {
+        setManualUpdateNote(
+          `发现新版本 v${outcome.latestVersion}，可点击右侧按钮前往下载`,
+        );
+      } else if (outcome.status === "upToDate") {
+        setManualUpdateNote(`当前已是最新版本 (v${outcome.currentVersion})`);
+      } else {
+        setManualUpdateNote("暂无法连接更新服务，请稍后重试");
+      }
+    } catch {
+      setManualUpdateNote("暂无法连接更新服务，请稍后重试");
+    } finally {
+      setCheckingUpdate(false);
+    }
+  };
+
   const handleSave = async () => {
     setSaving(true);
     setError(null);
     try {
       const updated = await api.updateSettings({
+        themeMode,
+        closeToTray,
         safeModeEnabled: safeMode,
         autoStartEnabled: autoStart,
         watchdogIntervalSec: intervalSec,
@@ -1064,8 +1110,12 @@ export function SettingsModal({
     <div className="modal-backdrop">
       <div className="modal-card">
         <div className="modal-header">
-          <h3>安全与浏览器设置</h3>
-          <button type="button" className="btn-icon-close" onClick={onClose}>
+          <h3>应用与安全设置</h3>
+          <button
+            type="button"
+            className="btn-icon-close"
+            onClick={handleCancel}
+          >
             <XIcon size={16} />
           </button>
         </div>
@@ -1075,6 +1125,35 @@ export function SettingsModal({
             <ErrorBanner error={error} onDismiss={() => setError(null)} />
           )}
 
+          {/* 1. 苹果风三档外观选择器 */}
+          <div className="form-field">
+            <label className="form-label">外观主题（自动联动原生标题栏）</label>
+            <div className="segmented-group">
+              {(
+                [
+                  ["system", "跟随系统 (默认)"],
+                  ["light", "浅色"],
+                  ["dark", "深色"],
+                ] as [ThemeMode, string][]
+              ).map(([mode, label]) => (
+                <button
+                  key={mode}
+                  type="button"
+                  className={`segment-btn ${themeMode === mode ? "active" : ""}`}
+                  onClick={() => {
+                    setThemeMode(mode);
+                    onPreviewTheme(mode);
+                  }}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div className="settings-divider" />
+
+          {/* 2. 安全守护、托盘驻留与开机静默自启 */}
           <div className="form-field">
             <label className="checkbox-label">
               <input
@@ -1086,7 +1165,21 @@ export function SettingsModal({
             </label>
           </div>
 
-          <div className="form-field" style={{ marginTop: 6 }}>
+          <div className="form-field">
+            <label className="checkbox-label">
+              <input
+                type="checkbox"
+                checked={closeToTray}
+                onChange={(e) => setCloseToTray(e.target.checked)}
+              />
+              <span>
+                关闭窗口时最小化到{IS_MAC ? "顶部菜单栏" : "系统托盘"}
+                （默认开启，持续保持本地转发与 45s 巡检）
+              </span>
+            </label>
+          </div>
+
+          <div className="form-field">
             <label className="checkbox-label">
               <input
                 type="checkbox"
@@ -1094,16 +1187,13 @@ export function SettingsModal({
                 onChange={(e) => setAutoStart(e.target.checked)}
               />
               <span>
-                开机自动启动（
-                {IS_MAC
-                  ? "写入当前用户 LaunchAgents 启动项，免管理员密码"
-                  : "写入当前用户 Windows 启动项，不触发管理员弹窗"}
-                ）
+                开机静默自启（自动初始化本地转发并静默驻留
+                {IS_MAC ? "菜单栏" : "托盘"}，不弹窗打扰）
               </span>
             </label>
           </div>
 
-          <div className="form-field" style={{ marginTop: 14 }}>
+          <div className="form-field" style={{ marginTop: 4 }}>
             <label className="form-label">后台安全巡检周期</label>
             <div className="segmented-group">
               {[30, 45, 60].map((sec) => (
@@ -1119,7 +1209,10 @@ export function SettingsModal({
             </div>
           </div>
 
-          <div className="form-field" style={{ marginTop: 16 }}>
+          <div className="settings-divider" />
+
+          {/* 3. 自定义 Brave 路径 */}
+          <div className="form-field">
             <label className="form-label">
               {IS_MAC
                 ? "手动指定 Brave 浏览器路径（支持 Brave Browser.app，留空自动探测）"
@@ -1147,8 +1240,8 @@ export function SettingsModal({
                 <span>{picking ? "选择中..." : "浏览"}</span>
               </button>
             </div>
-            <div className="muted-hint" style={{ marginTop: 6 }}>
-              为保障账号防封安全，本客户端强制仅使用 Brave 安全隔离浏览器（不再降级 Chrome/Edge/Safari）。{" "}
+            <div className="muted-hint" style={{ marginTop: 4 }}>
+              为保障账号防封安全，本客户端强制仅使用 Brave 安全隔离浏览器。{" "}
               <button
                 type="button"
                 className="btn-link"
@@ -1161,8 +1254,51 @@ export function SettingsModal({
             </div>
           </div>
 
+          <div className="settings-divider" />
+
+          {/* 4. 轻量版本更新检查 */}
+          <div className="update-status-row">
+            <div className="update-status-info">
+              <span className="update-status-title tabular-nums">
+                当前版本 v{appVersion}
+              </span>
+              <span className="update-status-sub">
+                {manualUpdateNote
+                  ? manualUpdateNote
+                  : latestUpdate?.status === "updateAvailable"
+                    ? `发现新版本 v${latestUpdate.latestVersion}`
+                    : "启动后静默检查新版本，弱网环境自动跳过"}
+              </span>
+            </div>
+            <div className="btn-row">
+              {latestUpdate?.status === "updateAvailable" && (
+                <button
+                  type="button"
+                  className="btn btn-sm btn-primary"
+                  onClick={() => void api.openExternal(latestUpdate.releaseUrl)}
+                >
+                  <span>前往下载</span>
+                  <ArrowUpRightIcon size={13} />
+                </button>
+              )}
+              <button
+                type="button"
+                className="btn btn-sm btn-secondary"
+                disabled={checkingUpdate}
+                onClick={() => void handleManualCheckUpdate()}
+              >
+                <RefreshIcon size={13} />
+                <span>{checkingUpdate ? "检查中..." : "检查更新"}</span>
+              </button>
+            </div>
+          </div>
+
           <div className="modal-footer">
-            <button type="button" className="btn btn-ghost" onClick={onClose}>
+            <button
+              type="button"
+              className="btn btn-ghost"
+              onClick={handleCancel}
+            >
               取消
             </button>
             <button
@@ -1172,6 +1308,82 @@ export function SettingsModal({
               onClick={() => void handleSave()}
             >
               {saving ? "保存中..." : "保存设置"}
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+// ============================================================================
+// 4.5 隔离环境 × 出口国家「防串号提醒」二次确认弹窗
+// ============================================================================
+
+export function CountrySwitchModal({
+  prompt,
+  onCancel,
+  onConfirmSwitch,
+}: {
+  prompt: CountrySwitchPrompt;
+  onCancel: () => void;
+  onConfirmSwitch: () => void;
+}) {
+  return (
+    <div className="modal-backdrop">
+      <div className="modal-card">
+        <div className="modal-header">
+          <h3 className="modal-title-with-icon">
+            <AlertTriangleIcon size={16} className="text-amber" />
+            <span>出口地区变更 · 防串号风控提醒</span>
+          </h3>
+          <button type="button" className="btn-icon-close" onClick={onCancel}>
+            <XIcon size={16} />
+          </button>
+        </div>
+
+        <div className="modal-body">
+          <div className="country-switch-compare">
+            <div className="country-switch-node">
+              <span className="country-switch-label">
+                隔离环境「{prompt.envName}」上次绑定地区
+              </span>
+              <strong className="country-switch-value">
+                {prompt.previousRegionName}
+              </strong>
+            </div>
+            <span className="country-switch-arrow">→</span>
+            <div className="country-switch-node">
+              <span className="country-switch-label">当前代理检测出口地区</span>
+              <strong className="country-switch-value text-amber">
+                {prompt.currentRegionName}
+              </strong>
+            </div>
+          </div>
+
+          <div className="warning-item">
+            <strong>跨国家使用同一隔离环境可能触发账号风控或串号</strong>
+            <p>
+              若您并非刻意切换地区，建议先取消并检查上方所选代理节点；若确需切换至新地区，确认后将自动重新对齐时区（
+              <code>{prompt.targetTimezone}</code>）与语言（
+              <code>{prompt.targetLang}</code>）后再启动，并更新该环境的地区绑定记录。
+            </p>
+          </div>
+
+          <div className="modal-footer">
+            <button
+              type="button"
+              className="btn btn-warning-solid"
+              onClick={onConfirmSwitch}
+            >
+              确认切换并重新对齐时区/语言
+            </button>
+            <button
+              type="button"
+              className="btn btn-primary"
+              onClick={onCancel}
+            >
+              取消并检查代理
             </button>
           </div>
         </div>
@@ -1269,26 +1481,35 @@ export function RiskConfirmModal({
 // ============================================================================
 
 export function WindowCloseProtectionModal({
+  source = "window_close",
   onCancel,
   onMinimizeToTray,
   onConfirmExit,
 }: {
+  source?: "window_close" | "tray_exit";
   onCancel: () => void;
   onMinimizeToTray: () => void;
   onConfirmExit: () => void;
 }) {
+  const isTrayExit = source === "tray_exit";
   return (
     <div className="modal-backdrop">
       <div className="modal-card">
         <div className="modal-header">
-          <h3>安全浏览器正在受保护运行中</h3>
+          <h3>
+            {isTrayExit
+              ? "确认退出客户端？"
+              : "安全浏览器正在受保护运行中"}
+          </h3>
           <button type="button" className="btn-icon-close" onClick={onCancel}>
-            ×
+            <XIcon size={16} />
           </button>
         </div>
         <div className="modal-body">
           <p className="confirm-desc">
-            当前安全浏览器正在通过本地转发器运行。请选择关闭窗口的方式：
+            {isTrayExit
+              ? "当前仍有由本客户端托管运行的隔离 Brave 实例。退出客户端将中断本地安全转发并优雅关闭该隔离浏览器（自动清理锁文件，不留残留）。"
+              : "当前安全浏览器正在通过本地转发器运行。请选择关闭窗口的方式："}
           </p>
           <div className="close-choice-box">
             <button
@@ -1298,11 +1519,11 @@ export function WindowCloseProtectionModal({
             >
               <div className="choice-title">
                 {IS_MAC
-                  ? "隐藏到顶部菜单栏后台运行（推荐）"
-                  : "最小化到系统托盘（推荐）"}
+                  ? "继续在顶部菜单栏后台运行（推荐）"
+                  : "最小化到系统托盘继续运行（推荐）"}
               </div>
               <div className="choice-sub">
-                隐藏主窗口，继续在后台维持本地代理转发与 IP/DNS 泄露自动熔断保护
+                隐藏主窗口，持续维持本地代理转发与 IP/DNS 泄露自动熔断保护
               </div>
             </button>
 
@@ -1311,9 +1532,9 @@ export function WindowCloseProtectionModal({
               className="choice-card danger"
               onClick={onConfirmExit}
             >
-              <div className="choice-title">彻底退出程序</div>
+              <div className="choice-title">确认退出客户端</div>
               <div className="choice-sub">
-                退出将同步强制关闭安全浏览器进程树并立即停止本地代理转发
+                优雅关闭当前隔离安全浏览器、清理隔离进程锁并停止本地安全转发
               </div>
             </button>
           </div>
@@ -1561,7 +1782,7 @@ export function NetworkRepairModal({
                   {result.probeLatencyMs !== null && (
                     <div
                       className="muted-hint tabular-nums"
-                      style={{ marginTop: 6, color: "#a7f3d0" }}
+                      style={{ marginTop: 6, color: "var(--status-green-text)" }}
                     >
                       国内直连回测已通过 · 响应耗时 {result.probeLatencyMs}ms
                       {result.forwarderPort
@@ -1571,12 +1792,8 @@ export function NetworkRepairModal({
                   )}
                   {result.portChangedWarning && (
                     <div
-                      className="info-note-card"
-                      style={{
-                        marginTop: 8,
-                        borderColor: "rgba(245, 158, 11, 0.45)",
-                        color: "#fcd34d",
-                      }}
+                      className="warning-item"
+                      style={{ marginTop: 8 }}
                     >
                       {result.portChangedWarning}
                     </div>
@@ -1740,7 +1957,11 @@ export function BraveGuideModal({
               </div>
               <div
                 className="muted-hint"
-                style={{ marginTop: 6, color: "#a7f3d0", wordBreak: "break-all" }}
+                style={{
+                  marginTop: 6,
+                  color: "var(--status-green-text)",
+                  wordBreak: "break-all",
+                }}
               >
                 路径：{status.path}
               </div>

@@ -208,3 +208,54 @@ export function PowerIcon(props: IconProps) {
     </SvgIcon>
   );
 }
+
+export function ChevronDownIcon(props: IconProps) {
+  return (
+    <SvgIcon {...props}>
+      <polyline points="6 9 12 15 18 9" />
+    </SvgIcon>
+  );
+}
+
+export function ArrowUpRightIcon(props: IconProps) {
+  return (
+    <SvgIcon {...props}>
+      <line x1="7" x2="17" y1="17" y2="7" />
+      <polyline points="7 7 17 7 17 17" />
+    </SvgIcon>
+  );
+}
+
+export function SunIcon(props: IconProps) {
+  return (
+    <SvgIcon {...props}>
+      <circle cx="12" cy="12" r="4" />
+      <path d="M12 2v2" />
+      <path d="M12 20v2" />
+      <path d="m4.93 4.93 1.41 1.41" />
+      <path d="m17.66 17.66 1.41 1.41" />
+      <path d="M2 12h2" />
+      <path d="M20 12h2" />
+      <path d="m6.34 17.66-1.41 1.41" />
+      <path d="m19.07 4.93-1.41 1.41" />
+    </SvgIcon>
+  );
+}
+
+export function MoonIcon(props: IconProps) {
+  return (
+    <SvgIcon {...props}>
+      <path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z" />
+    </SvgIcon>
+  );
+}
+
+export function AutoThemeIcon(props: IconProps) {
+  return (
+    <SvgIcon {...props}>
+      <circle cx="12" cy="12" r="9" />
+      <path d="M12 3v18" />
+      <path d="M12 7a5 5 0 0 1 0 10" />
+    </SvgIcon>
+  );
+}

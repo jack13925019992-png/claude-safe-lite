@@ -1,0 +1,232 @@
+name: Prebuild Verify (Windows & macOS · No Release)
+
+# 物理零风险预编译验证通道：
+# 1. 仅响应 `verify/**` 非发版测试分支推送与手动 workflow_dispatch；
+# 2. 顶层仅授予只读权限 (contents: read)，彻底不包含任何 Release 发布或 Tag 覆盖步骤；
+# 3. 产物仅上传至 Actions 临时 Artifact（7 天自动过期），绝不触发正式版发布或用户自动更新。
+on:
+  push:
+    branches:
+      - "verify/**"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: prebuild-verify-${{ github.ref_name }}
+  cancel-in-progress: true
+
+env:
+  CARGO_INCREMENTAL: "0"
+  CARGO_TERM_COLOR: "always"
+  CSC_IDENTITY_AUTO_DISCOVERY: "false"
+
+jobs:
+  # ==========================================================================
+  # 1. Windows x64 编译、#[cfg(windows)] 零告警校验、全量测试与安装包构建
+  # ==========================================================================
+  verify-windows:
+    name: Verify Windows x64 (Check + Test + Build)
+    runs-on: windows-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: 1. 检出源码
+        uses: actions/checkout@v4
+
+      - name: 2. 安全门禁自检（拦截私钥与敏感文件）
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $leaked = Get-ChildItem -Recurse -File -Force | Where-Object {
+            $_.FullName -notmatch '\\(\.git|node_modules)\\' -and (
+              $_.Name -eq 'issuer-config.json' -or
+              $_.Name -like '*授权码分发器*' -or
+              $_.Extension -in @('.pem', '.key', '.p8', '.p12', '.pfx') -or
+              ($_.Name -match '^\.env(\..+)?$' -and $_.Name -ne '.env.example') -or
+              $_.Name -match '(private.*key|secret.*key|ed25519.*seed)'
+            )
+          }
+          if ($leaked) {
+            $relNames = $leaked | ForEach-Object { $_.Name }
+            Write-Error "安全门禁拦截：检测到敏感文件 ($($relNames -join ', '))！"
+            exit 1
+          }
+          Write-Host "✓ Windows 安全门禁检查通过。"
+
+      - name: 3. 配置 Node.js 20 与 npm 缓存
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: "npm"
+
+      - name: 4. 配置 Rust 工具链 (x86_64-pc-windows-msvc)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: 5. 启用 Rust 编译缓存
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "src-tauri -> target"
+          cache-on-failure: true
+
+      - name: 6. 安装前端依赖并执行 TypeScript + Vite 构建
+        run: |
+          npm ci
+          npm run build
+
+      - name: 7. 严格零告警校验 Windows 代码路径 (-D warnings)
+        shell: pwsh
+        env:
+          RUSTFLAGS: "-D warnings"
+        run: |
+          cargo check --manifest-path src-tauri/Cargo.toml --all-targets
+
+      - name: 8. 运行 Windows 端全量自动化测试（含 stage4 6 个核心必过用例）
+        shell: pwsh
+        run: |
+          cargo test --manifest-path src-tauri/Cargo.toml --tests -- --nocapture
+
+      - name: 9. 预编译 Windows 安装包与单文件绿色版（仅验证，不发布）
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: "false"
+        run: npx tauri build --bundles nsis,msi
+
+      - name: 10. 核对产物大小并归档至内部临时暂存区
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $cfg = Get-Content "src-tauri/tauri.conf.json" -Raw | ConvertFrom-Json
+          $ver = $cfg.version
+          New-Item -ItemType Directory -Force -Path "prebuild-artifacts" | Out-Null
+
+          $nsisExe = Get-ChildItem -Path "src-tauri/target" -Filter "*setup*.exe" -Recurse |
+            Where-Object { $_.FullName -match 'release[\\/]bundle[\\/]nsis' } |
+            Select-Object -First 1
+          if (-not $nsisExe) { Write-Error "未找到 NSIS 安装包！"; exit 1 }
+          Copy-Item $nsisExe.FullName "prebuild-artifacts/PREBUILD_Claude-Safe-Lite_v${ver}_Windows_x64_Setup.exe"
+
+          $msiPkg = Get-ChildItem -Path "src-tauri/target" -Filter "*.msi" -Recurse |
+            Where-Object { $_.FullName -match 'release[\\/]bundle[\\/]msi' } |
+            Select-Object -First 1
+          if ($msiPkg) {
+            Copy-Item $msiPkg.FullName "prebuild-artifacts/PREBUILD_Claude-Safe-Lite_v${ver}_Windows_x64_Installer.msi"
+          }
+
+          $portableExe = "src-tauri/target/release/claude-safe-lite.exe"
+          if (-not (Test-Path $portableExe)) { Write-Error "未找到主程序 EXE！"; exit 1 }
+          Copy-Item $portableExe "prebuild-artifacts/PREBUILD_Claude-Safe-Lite_v${ver}_Windows_x64_Portable.exe"
+
+          Get-ChildItem "prebuild-artifacts" | Format-Table Name, @{Name="MB";Expression={[math]::Round($_.Length/1MB, 2)}}
+
+      - name: 11. 上传 Windows 测试产物 (7 天临时 Artifact，不对外发布)
+        uses: actions/upload-artifact@v4
+        with:
+          name: prebuild-windows-${{ github.run_number }}
+          path: |
+            prebuild-artifacts/*.exe
+            prebuild-artifacts/*.msi
+          retention-days: 7
+          if-no-files-found: error
+
+  # ==========================================================================
+  # 2. macOS Universal 双架构编译、全量测试与 .dmg 预编译验证
+  # ==========================================================================
+  verify-macos:
+    name: Verify macOS Universal (Check + Test + Build)
+    runs-on: macos-15-intel
+    timeout-minutes: 45
+
+    steps:
+      - name: 1. 检出源码
+        uses: actions/checkout@v4
+
+      - name: 2. 安全门禁自检（拦截私钥与敏感文件）
+        shell: bash
+        run: |
+          set -euo pipefail
+          LEAKED_FILES=$(find . \
+            -not -path './.git/*' \
+            -not -path './node_modules/*' \
+            \( \
+              -iname 'issuer-config.json' -o \
+              -iname '*授权码分发器*' -o \
+              -iname '*.pem' -o \
+              -iname '*.key' -o \
+              -iname '*.p8' -o \
+              -iname '*.p12' -o \
+              -iname '*.pfx' -o \
+              -iname '.env' -o \
+              \( -iname '.env.*' -not -iname '.env.example' \) -o \
+              -iname '*private*key*' -o \
+              -iname '*secret*key*' -o \
+              -iname '*ed25519*seed*' \
+            \) -exec basename {} \; || true)
+          if [ -n "$LEAKED_FILES" ]; then
+            echo "::error::安全门禁拦截：检测到敏感文件 ($LEAKED_FILES)！"
+            exit 1
+          fi
+          echo "✓ macOS 安全门禁检查通过。"
+
+      - name: 3. 配置 Node.js 20 与 npm 缓存
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: "npm"
+
+      - name: 4. 配置 Rust 双架构工具链 (arm64 + x86_64)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+
+      - name: 5. 启用 Rust 编译缓存
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "src-tauri -> target"
+          cache-on-failure: true
+
+      - name: 6. 安装前端依赖并执行 TypeScript + Vite 构建
+        run: |
+          npm ci
+          npm run build
+
+      - name: 7. 严格零告警校验与全量自动化测试
+        env:
+          RUSTFLAGS: "-D warnings"
+        run: |
+          cargo check --manifest-path src-tauri/Cargo.toml --all-targets
+          cargo test --manifest-path src-tauri/Cargo.toml --tests -- --nocapture
+
+      - name: 8. 预编译 macOS Universal 双架构 .dmg（仅验证，不发布）
+        env:
+          APPLE_SIGNING_IDENTITY: "-"
+          CSC_IDENTITY_AUTO_DISCOVERY: "false"
+        run: npx tauri build --target universal-apple-darwin --bundles dmg
+
+      - name: 9. 校验双架构与体积并归档
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION=$(node -p "require('./src-tauri/tauri.conf.json').version")
+          UNI_BIN="src-tauri/target/universal-apple-darwin/release/claude-safe-lite"
+          ARCHS=$(lipo -archs "$UNI_BIN")
+          echo "✓ 已验证 macOS 二进制架构: $ARCHS"
+          if [[ "$ARCHS" != *"x86_64"* ]] || [[ "$ARCHS" != *"arm64"* ]]; then
+            echo "::error::双架构校验失败！当前仅包含: $ARCHS"
+            exit 1
+          fi
+
+          RAW_DMG=$(find src-tauri/target/universal-apple-darwin/release/bundle/dmg -maxdepth 1 -name "*.dmg" | head -n 1)
+          mkdir -p prebuild-artifacts
+          cp "$RAW_DMG" "prebuild-artifacts/PREBUILD_Claude-Safe-Lite_v${VERSION}_macOS_Universal.dmg"
+          ls -lh prebuild-artifacts/
+
+      - name: 10. 上传 macOS 测试产物 (7 天临时 Artifact，不对外发布)
+        uses: actions/upload-artifact@v4
+        with:
+          name: prebuild-macos-${{ github.run_number }}
+          path: prebuild-artifacts/*.dmg
+          retention-days: 7
+          if-no-files-found: error

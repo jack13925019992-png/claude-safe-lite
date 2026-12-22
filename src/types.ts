@@ -15,6 +15,48 @@ export type BrowserLifecycleState = "idle" | "launching" | "running" | "exited";
 
 export type TripKind = "ip_or_dns_leak" | "proxy_disconnected";
 
+export type ThemeMode = "system" | "light" | "dark";
+
+export interface RecentWorkdirItem {
+  path: string;
+  exists: boolean;
+}
+
+export interface CliDragDropPayload {
+  resolvedDir: string;
+  wasFile: boolean;
+}
+
+export interface CountrySwitchPrompt {
+  envName: string;
+  previousCountryCode: string;
+  previousRegionName: string;
+  currentCountryCode: string;
+  currentRegionName: string;
+  targetTimezone: string;
+  targetLang: string;
+}
+
+export type UpdateCheckOutcome =
+  | {
+      status: "updateAvailable";
+      currentVersion: string;
+      latestVersion: string;
+      releaseUrl: string;
+      releaseNotes: string | null;
+      publishedAt: string | null;
+    }
+  | {
+      status: "upToDate";
+      currentVersion: string;
+      latestVersion: string;
+    }
+  | {
+      status: "unavailable";
+      currentVersion: string;
+      reason: string;
+    };
+
 export interface HumanizedError {
   code: string;
   userMessage: string;
@@ -54,6 +96,8 @@ export interface AppSettings {
   safeModeEnabled: boolean;
   watchdogIntervalSec: number;
   autoStartEnabled: boolean;
+  themeMode: ThemeMode;
+  closeToTray: boolean;
 }
 
 export interface BrowserProfileEnv {
@@ -150,19 +194,26 @@ export interface BraveDownloadInfo {
 export interface BraveDetectionStatus {
   installed: boolean;
   kind: "custom" | "brave" | null;
+  source: "custom" | "auto" | "missing" | string;
   path: string | null;
+  detail: string | null;
   downloadInfo: BraveDownloadInfo;
 }
 
 export interface AppFullStateResponse {
+  appVersion: string;
   license: LicenseStatusView;
   proxies: ProxyView[];
   activeProxyId: string | null;
   settings: AppSettings;
+  systemIsDark: boolean;
+  startedSilently: boolean;
   hasInitialPurified: boolean;
   braveStatus: BraveDetectionStatus;
   browserEnvs: BrowserProfileEnv[];
   activeBrowserEnvId: string;
+  recentCliWorkdirs: RecentWorkdirItem[];
+  latestUpdate: UpdateCheckOutcome | null;
   browserState: BrowserLifecycleState;
   runningProxyId: string | null;
   runningBrowserEnvId: string | null;
@@ -189,6 +240,11 @@ export type LaunchBrowserResponse =
       outcome: "needsWarningConfirm";
       warnings: CheckItemResult[];
       report: CheckReport;
+    }
+  | {
+      outcome: "needsCountrySwitchConfirm";
+      prompt: CountrySwitchPrompt;
+      report: CheckReport | null;
     }
   | {
       outcome: "braveMissing";

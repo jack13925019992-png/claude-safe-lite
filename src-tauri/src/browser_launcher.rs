@@ -67,7 +67,11 @@ pub struct BraveDownloadInfo {
 pub struct BraveDetectionStatus {
     pub installed: bool,
     pub kind: Option<BrowserKind>,
+    /// 探测来源：`custom`（自定义路径） / `auto`（系统自动探测） / `missing`（未检测到）
+    pub source: String,
     pub path: Option<String>,
+    /// 缺失或自定义路径失效时的结构化说明
+    pub detail: Option<String>,
     pub download_info: BraveDownloadInfo,
 }
 
@@ -521,19 +525,117 @@ pub fn get_brave_download_info() -> BraveDownloadInfo {
 /// 静默检测当前系统 Brave 浏览器安装状态（用于 UI 启动/状态检查与零打扰引导）
 pub fn check_brave_status(custom_path: Option<&str>) -> BraveDetectionStatus {
     let download_info = get_brave_download_info();
+    let has_custom = custom_path
+        .map(|s| !s.trim().trim_matches('"').is_empty())
+        .unwrap_or(false);
+
     match detect_browser(custom_path, None) {
         Ok(detected) => BraveDetectionStatus {
             installed: true,
+            source: match detected.kind {
+                BrowserKind::Custom => "custom".to_string(),
+                BrowserKind::Brave => "auto".to_string(),
+            },
             kind: Some(detected.kind),
             path: Some(detected.path.to_string_lossy().to_string()),
+            detail: None,
             download_info,
         },
-        Err(_) => BraveDetectionStatus {
-            installed: false,
-            kind: None,
-            path: None,
-            download_info,
-        },
+        Err(err) => {
+            // 若用户填写了失效的自定义路径，尝试静默回退自动探测，但优先向调用方汇报缺失或回退状态
+            if has_custom && err.code == "CUSTOM_BROWSER_INVALID" {
+                if let Ok(fallback) = detect_browser(None, None) {
+                    return BraveDetectionStatus {
+                        installed: true,
+                        source: "auto".to_string(),
+                        kind: Some(fallback.kind),
+                        path: Some(fallback.path.to_string_lossy().to_string()),
+                        detail: Some(
+                            "自定义 Brave 路径已失效，已自动回退至系统默认安装的 Brave 路径"
+                                .to_string(),
+                        ),
+                        download_info,
+                    };
+                }
+            }
+            BraveDetectionStatus {
+                installed: false,
+                kind: None,
+                source: "missing".to_string(),
+                path: None,
+                detail: Some(err.user_message),
+                download_info,
+            }
+        }
+    }
+}
+
+/// 纯函数路径解析（供自动化单测验证：自定义路径优先级 → 默认候选回退 → 缺失结构化返回）
+pub fn resolve_brave_from_candidates(
+    custom_path: Option<&str>,
+    default_candidates: &[PathBuf],
+) -> BraveDetectionStatus {
+    let download_info = get_brave_download_info();
+
+    if let Some(raw_custom) = custom_path {
+        let trimmed = raw_custom.trim().trim_matches('"');
+        if !trimmed.is_empty() {
+            if let Some(resolved) = resolve_browser_executable_path(Path::new(trimmed)) {
+                return BraveDetectionStatus {
+                    installed: true,
+                    kind: Some(BrowserKind::Custom),
+                    source: "custom".to_string(),
+                    path: Some(resolved.to_string_lossy().to_string()),
+                    detail: None,
+                    download_info,
+                };
+            }
+            // 自定义路径无效时，按回退策略尝试默认候选路径
+            for cand in default_candidates {
+                if let Some(resolved) = resolve_browser_executable_path(cand) {
+                    return BraveDetectionStatus {
+                        installed: true,
+                        kind: Some(BrowserKind::Brave),
+                        source: "auto".to_string(),
+                        path: Some(resolved.to_string_lossy().to_string()),
+                        detail: Some(
+                            "自定义 Brave 路径不存在，已自动回退至默认探测路径".to_string(),
+                        ),
+                        download_info,
+                    };
+                }
+            }
+            return BraveDetectionStatus {
+                installed: false,
+                kind: None,
+                source: "missing".to_string(),
+                path: None,
+                detail: Some("手动指定的 Brave 路径无效且系统未检测到默认 Brave".to_string()),
+                download_info,
+            };
+        }
+    }
+
+    for cand in default_candidates {
+        if let Some(resolved) = resolve_browser_executable_path(cand) {
+            return BraveDetectionStatus {
+                installed: true,
+                kind: Some(BrowserKind::Brave),
+                source: "auto".to_string(),
+                path: Some(resolved.to_string_lossy().to_string()),
+                detail: None,
+                download_info,
+            };
+        }
+    }
+
+    BraveDetectionStatus {
+        installed: false,
+        kind: None,
+        source: "missing".to_string(),
+        path: None,
+        detail: Some("未在系统常见安装路径检测到 Brave 浏览器".to_string()),
+        download_info,
     }
 }
 
@@ -1050,12 +1152,14 @@ struct ActiveBrowserSession {
     _forwarder_lease: ForwarderLease,
 }
 
+type BrowserStateListener = Arc<dyn Fn(BrowserLifecycleState) + Send + Sync>;
+
 pub struct BrowserLauncher {
     logger: Arc<Logger>,
     lock_manager: Arc<ProcessLockManager>,
     active: Mutex<Option<ActiveBrowserSession>>,
     next_session_id: Mutex<u64>,
-    state_listener: Mutex<Option<Arc<dyn Fn(BrowserLifecycleState) + Send + Sync>>>,
+    state_listener: Mutex<Option<BrowserStateListener>>,
     natural_exit_hook: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
 
@@ -1301,9 +1405,10 @@ impl BrowserLauncher {
                     .map(|p| p == forwarder_port)
                     .unwrap_or(false);
 
-                if allow_auto_focus_existing && port_matches && is_real_brave_binary(&detected.path)
-                {
-                    if try_focus_or_open_isolated_window(
+                if allow_auto_focus_existing
+                    && port_matches
+                    && is_real_brave_binary(&detected.path)
+                    && try_focus_or_open_isolated_window(
                         &profile_dir,
                         &detected.path,
                         CLAUDE_WEB_URL,
@@ -1311,20 +1416,19 @@ impl BrowserLauncher {
                         Some(&self.logger),
                     )
                     .is_ok()
-                    {
-                        self.logger.info(
-                            LogKind::Launch,
-                            format!(
-                                "检测到隔离目录已有同端口 Brave 驻留 (PID={:?})，已无感唤起窗口",
-                                pids
-                            ),
-                        );
-                        return Ok(LaunchDetailedResult {
-                            browser: detected,
-                            recovered_existing: true,
-                            env_notice: None,
-                        });
-                    }
+                {
+                    self.logger.info(
+                        LogKind::Launch,
+                        format!(
+                            "检测到隔离目录已有同端口 Brave 驻留 (PID={:?})，已无感唤起窗口",
+                            pids
+                        ),
+                    );
+                    return Ok(LaunchDetailedResult {
+                        browser: detected,
+                        recovered_existing: true,
+                        env_notice: None,
+                    });
                 }
 
                 let detail = format!(
@@ -1457,9 +1561,9 @@ impl BrowserLauncher {
 
         self.emit_state(BrowserLifecycleState::Running);
 
-        // 9. 启动每秒一次的沙箱进程数 + 双重身份进程锁存活监控协程
+        // 9. 启动每秒一次的沙箱进程数 + 双重身份进程锁存活监控协程（安全跨线程派发，绝不在无 Reactor 线程 panic）
         let launcher_clone = self.clone();
-        tokio::spawn(async move {
+        let watch_fut = async move {
             let launch_instant = Instant::now();
             loop {
                 tokio::time::sleep(Duration::from_secs(1)).await;
@@ -1476,13 +1580,9 @@ impl BrowserLauncher {
                         return;
                     }
 
+                    let _ = launch_instant;
                     if sess.sandbox.is_alive() {
                         true
-                    } else if launch_instant.elapsed() < Duration::from_secs(3) {
-                        ProcessLockManager::has_verified_active_process(
-                            &sess.profile_dir,
-                            Some(&sess.browser.path),
-                        )
                     } else {
                         ProcessLockManager::has_verified_active_process(
                             &sess.profile_dir,
@@ -1529,7 +1629,12 @@ impl BrowserLauncher {
                     return;
                 }
             }
-        });
+        };
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(watch_fut);
+        } else {
+            tauri::async_runtime::spawn(watch_fut);
+        }
 
         Ok(LaunchDetailedResult {
             browser: detected,

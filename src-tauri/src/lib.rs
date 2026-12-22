@@ -15,24 +15,34 @@ pub mod proxy_store;
 pub mod socks5;
 pub mod tool_launcher;
 pub mod tray;
+pub mod updater;
 pub mod watchdog;
 #[cfg(all(target_os = "windows", target_env = "gnu"))]
 pub mod wv2_embedded;
 
 use std::sync::{Arc, Mutex};
-use tauri::{AppHandle, Emitter, Manager, WindowEvent};
+use tauri::{AppHandle, DragDropEvent, Emitter, Manager, Theme, WebviewWindow, WindowEvent};
 
+use crate::autostart::parse_silent_launch_flag;
 use crate::browser_launcher::BrowserLauncher;
 use crate::checker::Checker;
 use crate::commands::{
-    EVENT_BROWSER_STATE, EVENT_CIRCUIT_BREAKER_STATE, EVENT_FORWARDER_STATE, EVENT_LICENSE_STATE,
-    EVENT_WATCHDOG_ALERT,
+    CliDragDropPayload, EVENT_BROWSER_STATE, EVENT_CIRCUIT_BREAKER_STATE, EVENT_CLI_DRAG_DROP,
+    EVENT_CLI_DRAG_HOVER, EVENT_CLI_DRAG_LEAVE, EVENT_FORWARDER_STATE, EVENT_LICENSE_STATE,
+    EVENT_SYSTEM_THEME_CHANGED, EVENT_UPDATE_AVAILABLE, EVENT_WATCHDOG_ALERT,
+    EVENT_WINDOW_CLOSE_REQUESTED,
 };
+use crate::constants::UPDATE_CHECK_DELAY_SECS;
 use crate::forwarder::{ForwarderLease, ForwarderManager, ForwarderStateSnapshot, LeaseOwner};
 use crate::license::{heartbeat_check_cloud, HeartbeatOutcome};
 use crate::logger::{LogKind, Logger};
-use crate::proxy_store::{resolve_default_app_data_dir, ProxyStore};
+use crate::process_lock::ProcessLockManager;
+use crate::proxy_store::{
+    resolve_cli_workdir_candidate, resolve_default_app_data_dir, ProxyStore, ResolvedTheme,
+    ThemeMode,
+};
 use crate::tray::{focus_main_window, send_windows_notification, TrayManager, TrayVisualState};
+use crate::updater::{check_latest_release, UpdateCheckOutcome};
 use crate::watchdog::Watchdog;
 
 /// 全局防重入操作互斥状态机（In-flight Guard）：
@@ -101,6 +111,8 @@ pub struct AppContext {
     pub op_coordinator: Arc<OperationCoordinator>,
     pub background_lease: Mutex<Option<ForwarderLease>>,
     pub last_error_code: Mutex<Option<String>>,
+    pub latest_update: Mutex<Option<UpdateCheckOutcome>>,
+    pub started_silently: bool,
 }
 
 impl AppContext {
@@ -127,15 +139,54 @@ impl AppContext {
     }
     /// 根据当前熔断态、浏览器运行态与后台转发器状态刷新系统托盘图标与菜单可用性
     pub fn refresh_tray_visual(&self, _app: &AppHandle) {
+        let forwarder_port = self.forwarder_mgr.active_port();
         let visual = if self.watchdog.is_locked() {
             TrayVisualState::TrippedLocked
         } else if self.browser_launcher.is_running() {
             let safe_mode = self.proxy_store.get_settings().safe_mode_enabled;
-            TrayVisualState::ProtectedRunning { safe_mode }
+            TrayVisualState::ProtectedRunning {
+                safe_mode,
+                forwarder_port,
+            }
         } else {
-            TrayVisualState::Idle
+            TrayVisualState::Idle { forwarder_port }
         };
         self.tray_mgr.update_visual(visual);
+    }
+
+    /// 检查当前是否存在由本客户端托管运行的隔离 Brave 实例（内存会话或当前激活隔离目录经双重核验的存活进程）
+    pub fn has_managed_isolated_browser_running(&self) -> bool {
+        if self.browser_launcher.is_running() {
+            return true;
+        }
+        if let Some(proxy_id) = self.proxy_store.active_proxy_id() {
+            let env_id = self.proxy_store.active_browser_env_id();
+            let profile_dir = self.proxy_store.profile_dir_for_env(&proxy_id, &env_id);
+            let custom_path = self.proxy_store.get_settings().custom_browser_path;
+            let expected_exe = custom_path
+                .as_deref()
+                .and_then(|p| crate::browser_launcher::resolve_browser_executable_path(std::path::Path::new(p)));
+            if ProcessLockManager::has_verified_active_process(
+                &profile_dir,
+                expected_exe.as_deref(),
+            ) {
+                return true;
+            }
+        }
+        false
+    }
+
+    pub fn latest_update(&self) -> Option<UpdateCheckOutcome> {
+        self.latest_update
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
+
+    pub fn set_latest_update(&self, outcome: UpdateCheckOutcome) {
+        if let Ok(mut g) = self.latest_update.lock() {
+            *g = Some(outcome);
+        }
     }
 
     /// 释放后台常驻转发器租约（供切换激活节点、修改/删除节点或退出授权前调用）
@@ -195,14 +246,39 @@ impl AppContext {
         }
     }
 
-    /// 安全彻底退出前清理：释放后台常驻租约 → 停止巡检 → 终止安全浏览器进程树 → 停止本地转发器全部连接
+    /// 安全彻底退出前清理：释放后台常驻租约 → 停止巡检 → 优雅终止安全浏览器进程树并清理全部残锁 → 停止本地转发器全部连接
     pub fn graceful_shutdown_all(&self) {
         self.drop_background_forwarder();
         self.watchdog.stop_monitoring();
         self.browser_launcher.force_kill("应用正在安全退出");
+        // 兜底精准清理当前活跃隔离目录的失活残锁，绝不遗留僵尸锁
+        let _ = self
+            .browser_launcher
+            .lock_manager()
+            .sweep_all_stale_locks(&self.proxy_store.sandbox_dir(), Some(&self.logger));
         self.forwarder_mgr.shutdown_all();
         self.logger.info(LogKind::App, "Claude Safe Lite v2 已清理全部资源并安全退出");
     }
+}
+
+/// 同步主窗口原生标题栏外观与初始底色（防止浅色模式顶黑脑门及启动瞬间白屏闪烁）
+pub fn apply_window_theme(window: &WebviewWindow, mode: ThemeMode) -> ResolvedTheme {
+    let target_tauri_theme = match mode {
+        ThemeMode::System => None,
+        ThemeMode::Light => Some(Theme::Light),
+        ThemeMode::Dark => Some(Theme::Dark),
+    };
+    let _ = window.set_theme(target_tauri_theme);
+
+    let system_is_dark = matches!(window.theme(), Ok(Theme::Dark));
+    let resolved = mode.resolve_effective(system_is_dark);
+
+    let bg = match resolved {
+        ResolvedTheme::Dark => tauri::window::Color(11, 13, 17, 255),
+        ResolvedTheme::Light => tauri::window::Color(245, 245, 247, 255),
+    };
+    let _ = window.set_background_color(Some(bg));
+    resolved
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -226,7 +302,16 @@ pub fn run() {
     );
     let tray_mgr = Arc::new(TrayManager::new());
 
-    logger.info(LogKind::App, "Claude Safe Lite v2 后端引擎启动完成");
+    let launch_args: Vec<String> = std::env::args().collect();
+    let started_silently = parse_silent_launch_flag(&launch_args);
+
+    logger.info(
+        LogKind::App,
+        format!(
+            "Claude Safe Lite v2 后端引擎启动完成 (静默自启模式={})",
+            started_silently
+        ),
+    );
 
     tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
@@ -244,6 +329,8 @@ pub fn run() {
             op_coordinator: Arc::new(OperationCoordinator::new()),
             background_lease: Mutex::new(None),
             last_error_code: Mutex::new(None),
+            latest_update: Mutex::new(None),
+            started_silently,
         })
         .setup(|app| {
             let handle = app.handle().clone();
@@ -255,9 +342,21 @@ pub fn run() {
                 "Claude安全客户端",
             );
 
-            // 若配置中开启了开机自启，静默对齐当前可执行文件路径（防止移动 Portable.exe 后路径失效）
-            if ctx.proxy_store.get_settings().auto_start_enabled {
-                let _ = crate::autostart::apply_system_autostart(true);
+            // 若配置中开启了开机自启，仅在正式发行环境静默对齐可执行文件路径（带开发环境防污染保护）
+            let initial_settings = ctx.proxy_store.get_settings();
+            crate::autostart::sync_system_autostart_on_boot(initial_settings.auto_start_enabled);
+
+            // 0. 窗口首次展示前同步对齐原生标题栏外观与背景色（零白屏闪烁 Zero FOUC）
+            if let Some(main_win) = app.get_webview_window("main") {
+                let _ = apply_window_theme(&main_win, initial_settings.theme_mode);
+                if !ctx.started_silently {
+                    let _ = main_win.show();
+                } else {
+                    ctx.logger.info(
+                        LogKind::App,
+                        "检测到开机静默自启标记，已跳过主窗口弹出并驻留系统托盘",
+                    );
+                }
             }
 
             // 1. 初始化系统托盘
@@ -265,12 +364,16 @@ pub fn run() {
                 ctx.logger
                     .warn(LogKind::App, format!("初始化系统托盘失败: {}", err));
             }
+            ctx.refresh_tray_visual(&handle);
 
             // 2. 绑定状态推送事件到前端 WebView
             {
                 let h = handle.clone();
                 ctx.forwarder_mgr.set_state_listener(move |snap| {
                     let _ = h.emit(EVENT_FORWARDER_STATE, snap);
+                    if let Some(c) = h.try_state::<AppContext>() {
+                        c.refresh_tray_visual(&h);
+                    }
                 });
             }
             {
@@ -374,22 +477,95 @@ pub fn run() {
                 });
             }
 
+            // 4. 启动 5 秒后异步静默检查轻量版本更新（断网/超时/限流 100% 静默吞错，绝不打扰启动）
+            {
+                let h = handle.clone();
+                tauri::async_runtime::spawn(async move {
+                    tokio::time::sleep(std::time::Duration::from_secs(UPDATE_CHECK_DELAY_SECS)).await;
+                    let Some(c) = h.try_state::<AppContext>() else {
+                        return;
+                    };
+                    let port = c.forwarder_mgr.active_port();
+                    let outcome = check_latest_release(port).await;
+                    c.set_latest_update(outcome.clone());
+                    if matches!(outcome, UpdateCheckOutcome::UpdateAvailable { .. }) {
+                        let _ = h.emit(EVENT_UPDATE_AVAILABLE, &outcome);
+                    }
+                });
+            }
+
             Ok(())
         })
         .on_window_event(|window, event| {
-            if window.label() == "main" {
-                if let WindowEvent::CloseRequested { api, .. } = event {
+            if window.label() != "main" {
+                return;
+            }
+            match event {
+                WindowEvent::CloseRequested { api, .. } => {
                     let app_handle = window.app_handle();
                     if let Some(ctx) = app_handle.try_state::<AppContext>() {
-                        if ctx.proxy_store.get_license_status().authorized {
-                            // 点击右上角关闭按钮（X）不退出，隐藏到系统托盘并保持 127.0.0.1:12223 本地转发器与巡检在后台持续运行
+                        let settings = ctx.proxy_store.get_settings();
+                        let authorized = ctx.proxy_store.get_license_status().authorized;
+                        if authorized && settings.close_to_tray {
+                            // 默认行为：隐藏到托盘/菜单栏，持续维持本地转发与每 45s 安全巡检
                             api.prevent_close();
                             let _ = window.hide();
+                        } else if ctx.has_managed_isolated_browser_running() {
+                            // 未开启最小化到托盘但隔离浏览器运行中：弹出温和确认窗防误断网
+                            api.prevent_close();
+                            let _ = app_handle.emit(EVENT_WINDOW_CLOSE_REQUESTED, true);
                         } else {
                             ctx.graceful_shutdown_all();
                         }
                     }
                 }
+                WindowEvent::ThemeChanged(theme) => {
+                    let is_dark = matches!(theme, Theme::Dark);
+                    let app_handle = window.app_handle();
+                    if let Some(ctx) = app_handle.try_state::<AppContext>() {
+                        if ctx.proxy_store.get_settings().theme_mode == ThemeMode::System {
+                            let bg = if is_dark {
+                                tauri::window::Color(11, 13, 17, 255)
+                            } else {
+                                tauri::window::Color(245, 245, 247, 255)
+                            };
+                            let _ = window.set_background_color(Some(bg));
+                        }
+                    }
+                    let _ = app_handle.emit(
+                        EVENT_SYSTEM_THEME_CHANGED,
+                        if is_dark { "dark" } else { "light" },
+                    );
+                }
+                WindowEvent::DragDrop(drag_event) => {
+                    let app_handle = window.app_handle();
+                    match drag_event {
+                        DragDropEvent::Enter { .. } | DragDropEvent::Over { .. } => {
+                            let _ = app_handle.emit(EVENT_CLI_DRAG_HOVER, true);
+                        }
+                        DragDropEvent::Leave => {
+                            let _ = app_handle.emit(EVENT_CLI_DRAG_LEAVE, true);
+                        }
+                        DragDropEvent::Drop { paths, .. } => {
+                            let _ = app_handle.emit(EVENT_CLI_DRAG_LEAVE, true);
+                            if let Some(first_path) = paths.first() {
+                                let was_file = first_path.is_file();
+                                if let Some(resolved_dir) = resolve_cli_workdir_candidate(first_path)
+                                {
+                                    let _ = app_handle.emit(
+                                        EVENT_CLI_DRAG_DROP,
+                                        CliDragDropPayload {
+                                            resolved_dir,
+                                            was_file,
+                                        },
+                                    );
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                _ => {}
             }
         })
         .invoke_handler(tauri::generate_handler![
@@ -416,6 +592,10 @@ pub fn run() {
             commands::get_diagnostic_report,
             commands::launch_claude_code,
             commands::launch_claude_desktop,
+            commands::list_recent_cli_workdirs,
+            commands::remove_recent_cli_workdir,
+            commands::prune_missing_cli_workdirs,
+            commands::check_app_update,
             commands::read_log,
             commands::export_log,
             commands::clear_log,

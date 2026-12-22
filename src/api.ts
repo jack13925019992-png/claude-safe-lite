@@ -11,6 +11,7 @@ import type {
   CheckItemResult,
   CheckReport,
   CircuitBreakerSnapshot,
+  CliDragDropPayload,
   ForwarderStateSnapshot,
   HumanizedError,
   LaunchBrowserResponse,
@@ -22,9 +23,11 @@ import type {
   ProxyView,
   PurifyEnvOptions,
   PurifySummary,
+  RecentWorkdirItem,
   ResetEnvOptions,
   ResetSummary,
   SaveProxyInput,
+  UpdateCheckOutcome,
   WatchdogAlertPayload,
 } from "./types";
 
@@ -110,20 +113,30 @@ export const api = {
 
   cancelChecks: () => invoke<void>("cancel_checks"),
 
-  launchBrowser: (force: boolean, allowWarnings?: boolean) =>
+  launchBrowser: (
+    force: boolean,
+    allowWarnings?: boolean,
+    allowCountrySwitch?: boolean,
+  ) =>
     invoke<LaunchBrowserResponse>("launch_browser", {
       force,
       allowWarnings: allowWarnings ?? null,
+      allowCountrySwitch: allowCountrySwitch ?? null,
     }),
 
   closeBrowser: () => invoke<boolean>("close_browser"),
 
   focusIsolatedBrowser: () => invoke<string>("focus_isolated_browser"),
 
-  restartIsolatedBrowser: (force?: boolean, allowWarnings?: boolean) =>
+  restartIsolatedBrowser: (
+    force?: boolean,
+    allowWarnings?: boolean,
+    allowCountrySwitch?: boolean,
+  ) =>
     invoke<LaunchBrowserResponse>("restart_isolated_browser", {
       force: force ?? null,
       allowWarnings: allowWarnings ?? null,
+      allowCountrySwitch: allowCountrySwitch ?? null,
     }),
 
   createBrowserEnv: (name: string) =>
@@ -140,6 +153,17 @@ export const api = {
     }),
 
   launchClaudeDesktop: () => invoke<string>("launch_claude_desktop"),
+
+  listRecentCliWorkdirs: () =>
+    invoke<RecentWorkdirItem[]>("list_recent_cli_workdirs"),
+
+  removeRecentCliWorkdir: (path: string) =>
+    invoke<RecentWorkdirItem[]>("remove_recent_cli_workdir", { path }),
+
+  pruneMissingCliWorkdirs: () =>
+    invoke<RecentWorkdirItem[]>("prune_missing_cli_workdirs"),
+
+  checkAppUpdate: () => invoke<UpdateCheckOutcome>("check_app_update"),
 
   readLog: (kind: LogKind, tail = 500) =>
     invoke<string[]>("read_log", { kind, tail }),
@@ -205,4 +229,36 @@ export const events = {
     handler: (state: LicenseStatusView) => void,
   ): Promise<UnlistenFn> =>
     listen<LicenseStatusView>("license-state", (e) => handler(e.payload)),
+
+  onSystemThemeChanged: (
+    handler: (theme: "dark" | "light") => void,
+  ): Promise<UnlistenFn> =>
+    listen<"dark" | "light">("system-theme-changed", (e) => handler(e.payload)),
+
+  onUpdateAvailable: (
+    handler: (outcome: UpdateCheckOutcome) => void,
+  ): Promise<UnlistenFn> =>
+    listen<UpdateCheckOutcome>("update-available", (e) => handler(e.payload)),
+
+  onTrayAction: (
+    handler: (action: "launch-browser" | "launch-cli" | "repair-network") => void,
+  ): Promise<UnlistenFn> =>
+    listen<"launch-browser" | "launch-cli" | "repair-network">(
+      "tray-action",
+      (e) => handler(e.payload),
+    ),
+
+  onTrayExitRequested: (handler: () => void): Promise<UnlistenFn> =>
+    listen("tray-exit-requested", () => handler()),
+
+  onCliDragHover: (handler: () => void): Promise<UnlistenFn> =>
+    listen("cli-drag-hover", () => handler()),
+
+  onCliDragLeave: (handler: () => void): Promise<UnlistenFn> =>
+    listen("cli-drag-leave", () => handler()),
+
+  onCliDragDrop: (
+    handler: (payload: CliDragDropPayload) => void,
+  ): Promise<UnlistenFn> =>
+    listen<CliDragDropPayload>("cli-drag-drop", (e) => handler(e.payload)),
 };

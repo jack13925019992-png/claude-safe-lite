@@ -250,6 +250,7 @@ fn test_proxy_store_crud_atomic_bak_recovery_and_zero_plaintext() {
             safe_mode_enabled: true,
             watchdog_interval_sec: 60,
             auto_start_enabled: true,
+            ..AppSettings::default()
         })
         .unwrap();
 

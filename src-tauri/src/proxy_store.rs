@@ -18,8 +18,8 @@ use uuid::Uuid;
 
 use crate::constants::{
     APP_DATA_DIR_NAME, CONFIG_BACKUP_FILE_NAME, CONFIG_DIR_NAME, CONFIG_FILE_NAME,
-    CONFIG_SCHEMA_VERSION, CONFIG_TEMP_FILE_NAME, PROFILES_DIR_NAME, SANDBOX_DIR_NAME,
-    WATCHDOG_ALLOWED_INTERVALS, WATCHDOG_DEFAULT_INTERVAL_SECS,
+    CONFIG_SCHEMA_VERSION, CONFIG_TEMP_FILE_NAME, PROFILES_DIR_NAME, RECENT_CLI_WORKDIRS_LIMIT,
+    SANDBOX_DIR_NAME, WATCHDOG_ALLOWED_INTERVALS, WATCHDOG_DEFAULT_INTERVAL_SECS,
 };
 use crate::crypto::{dpapi_decrypt, dpapi_encrypt, CryptoError};
 use crate::license::{
@@ -49,6 +49,41 @@ pub enum StoreError {
     Unauthorized,
 }
 
+/// 外观主题模式（跟随系统 / 浅色 / 深色）
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum ThemeMode {
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
+/// 最终生效外观（浅色 / 深色）
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum ResolvedTheme {
+    Light,
+    Dark,
+}
+
+impl ThemeMode {
+    /// 根据用户偏好与当前操作系统深浅色计算出最终渲染主题
+    pub fn resolve_effective(self, system_is_dark: bool) -> ResolvedTheme {
+        match self {
+            ThemeMode::Light => ResolvedTheme::Light,
+            ThemeMode::Dark => ResolvedTheme::Dark,
+            ThemeMode::System => {
+                if system_is_dark {
+                    ResolvedTheme::Dark
+                } else {
+                    ResolvedTheme::Light
+                }
+            }
+        }
+    }
+}
+
 /// 全局应用设置（持久化至 `config.json`）
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -60,9 +95,17 @@ pub struct AppSettings {
     pub watchdog_interval_sec: u64,
     #[serde(default)]
     pub auto_start_enabled: bool,
+    #[serde(default)]
+    pub theme_mode: ThemeMode,
+    #[serde(default = "default_close_to_tray")]
+    pub close_to_tray: bool,
 }
 
 fn default_safe_mode() -> bool {
+    true
+}
+
+fn default_close_to_tray() -> bool {
     true
 }
 
@@ -77,8 +120,107 @@ impl Default for AppSettings {
             safe_mode_enabled: true,
             watchdog_interval_sec: WATCHDOG_DEFAULT_INTERVAL_SECS,
             auto_start_enabled: false,
+            theme_mode: ThemeMode::System,
+            close_to_tray: true,
         }
     }
+}
+
+/// Claude Code (CLI) 最近工作目录条目（含实时存在性校验状态）
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct RecentWorkdirItem {
+    pub path: String,
+    pub exists: bool,
+}
+
+/// 规范化 CLI 工作目录（若拖入的是文件，自动提取其父目录路径；若为目录直接返回）
+pub fn resolve_cli_workdir_candidate(raw: &Path) -> Option<String> {
+    let trimmed = raw.to_string_lossy().trim().trim_matches('"').to_string();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let path = PathBuf::from(&trimmed);
+    let resolved = if path.is_file() {
+        path.parent()?.to_path_buf()
+    } else if path.is_dir() {
+        path
+    } else {
+        // 路径暂不可访问时，若明显带文件后缀则尝试取其父目录，否则保留原路径由上层提示
+        if path.extension().is_some() {
+            path.parent().map(|p| p.to_path_buf()).unwrap_or(path)
+        } else {
+            path
+        }
+    };
+
+    let s = resolved.to_string_lossy().to_string();
+    let cleaned = trim_trailing_dir_sep(&s);
+    if cleaned.is_empty() {
+        None
+    } else {
+        Some(cleaned)
+    }
+}
+
+fn trim_trailing_dir_sep(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed == "/" || trimmed == "\\" {
+        return trimmed.to_string();
+    }
+    #[cfg(windows)]
+    {
+        // 保留盘符根目录如 C:\
+        if trimmed.len() == 3 && trimmed.as_bytes()[1] == b':' && (trimmed.ends_with('\\') || trimmed.ends_with('/')) {
+            return trimmed.to_string();
+        }
+        trimmed.trim_end_matches(['\\', '/']).to_string()
+    }
+    #[cfg(not(windows))]
+    {
+        trimmed.trim_end_matches('/').to_string()
+    }
+}
+
+fn workdir_eq(a: &str, b: &str) -> bool {
+    let na = trim_trailing_dir_sep(a);
+    let nb = trim_trailing_dir_sep(b);
+    #[cfg(windows)]
+    {
+        na.replace('/', "\\").eq_ignore_ascii_case(&nb.replace('/', "\\"))
+    }
+    #[cfg(not(windows))]
+    {
+        na == nb
+    }
+}
+
+/// 合并并维护最近工作目录列表（规范化去重、置顶排序、按上限裁剪）
+pub fn merge_recent_workdir_list(
+    existing: &[String],
+    new_dir: &str,
+    max_len: usize,
+) -> Vec<String> {
+    let cleaned = trim_trailing_dir_sep(new_dir);
+    if cleaned.is_empty() || max_len == 0 {
+        return existing.iter().take(max_len).cloned().collect();
+    }
+
+    let mut next: Vec<String> = Vec::with_capacity(max_len);
+    next.push(cleaned.clone());
+    for item in existing {
+        let norm = trim_trailing_dir_sep(item);
+        if norm.is_empty() || workdir_eq(&norm, &cleaned) {
+            continue;
+        }
+        if !next.iter().any(|x| workdir_eq(x, &norm)) {
+            next.push(norm);
+        }
+        if next.len() >= max_len {
+            break;
+        }
+    }
+    next
 }
 
 pub const DEFAULT_BROWSER_ENV_ID: &str = "default";
@@ -169,6 +311,9 @@ pub struct AppConfigFile {
     /// 是否已完成首次强制净化（新装空白用户默认 false，老版本升级用户自动无感置为 true）
     #[serde(default)]
     pub has_initial_purified: bool,
+    /// 最近成功使用的 Claude Code (CLI) 工作目录（最多 5 条，置顶排序）
+    #[serde(default)]
+    pub recent_cli_workdirs: Vec<String>,
 }
 
 fn default_schema_version() -> u32 {
@@ -186,6 +331,7 @@ impl Default for AppConfigFile {
             active_browser_env_id: default_active_browser_env_id(),
             license_encrypted: None,
             has_initial_purified: false,
+            recent_cli_workdirs: Vec::new(),
         }
     }
 }
@@ -337,7 +483,7 @@ pub fn validate_and_normalize_host(raw_host: &str) -> Result<String, StoreError>
 
 /// 校验 RFC 1929 用户名与密码约束（单字段 UTF-8 字节长度 1..=255）
 pub fn validate_rfc1929_field(field_label: &str, value: &str) -> Result<(), StoreError> {
-    let byte_len = value.as_bytes().len();
+    let byte_len = value.len();
     if byte_len == 0 {
         return Err(StoreError::Validation(format!(
             "开启认证后{}不能为空",
@@ -824,6 +970,20 @@ impl ProxyStore {
         {
             cfg.active_browser_env_id = DEFAULT_BROWSER_ENV_ID.to_string();
         }
+
+        // 规范化最近 CLI 工作目录（去重并限制上限 5 条）
+        let mut deduped_dirs: Vec<String> = Vec::new();
+        for dir in &cfg.recent_cli_workdirs {
+            let norm = trim_trailing_dir_sep(dir);
+            if norm.is_empty() || deduped_dirs.iter().any(|x| workdir_eq(x, &norm)) {
+                continue;
+            }
+            deduped_dirs.push(norm);
+            if deduped_dirs.len() >= RECENT_CLI_WORKDIRS_LIMIT {
+                break;
+            }
+        }
+        cfg.recent_cli_workdirs = deduped_dirs;
     }
 
     /// 将当前已存代理的用户名与解密密码同步注册到 Logger 脱敏引擎
@@ -1076,6 +1236,70 @@ impl ProxyStore {
         });
         self.persist_atomic(&snapshot)?;
         Ok(new_settings)
+    }
+
+    /// 列出最近使用的 Claude Code (CLI) 工作目录，并实时校验各目录当前是否存在
+    pub fn list_recent_cli_workdirs(&self) -> Vec<RecentWorkdirItem> {
+        self.read_state(|s| {
+            s.config
+                .recent_cli_workdirs
+                .iter()
+                .map(|p| RecentWorkdirItem {
+                    path: p.clone(),
+                    exists: Path::new(p).is_dir(),
+                })
+                .collect()
+        })
+    }
+
+    /// 记录一次成功使用的 CLI 工作目录（去重、置顶排序、最多保留 5 条并原子持久化）
+    pub fn record_recent_cli_workdir(
+        &self,
+        raw_path: &str,
+    ) -> Result<Vec<RecentWorkdirItem>, StoreError> {
+        let Some(resolved) = resolve_cli_workdir_candidate(Path::new(raw_path)) else {
+            return Ok(self.list_recent_cli_workdirs());
+        };
+        let snapshot = self.write_state(|s| {
+            s.config.recent_cli_workdirs = merge_recent_workdir_list(
+                &s.config.recent_cli_workdirs,
+                &resolved,
+                RECENT_CLI_WORKDIRS_LIMIT,
+            );
+            s.config.clone()
+        });
+        self.persist_atomic(&snapshot)?;
+        Ok(self.list_recent_cli_workdirs())
+    }
+
+    /// 从最近工作目录列表中单条移除指定路径
+    pub fn remove_recent_cli_workdir(
+        &self,
+        target_path: &str,
+    ) -> Result<Vec<RecentWorkdirItem>, StoreError> {
+        let snapshot = self.write_state(|s| {
+            s.config
+                .recent_cli_workdirs
+                .retain(|p| !workdir_eq(p, target_path));
+            s.config.clone()
+        });
+        self.persist_atomic(&snapshot)?;
+        Ok(self.list_recent_cli_workdirs())
+    }
+
+    /// 清理所有已失效（磁盘上不再存在）的最近工作目录记录
+    pub fn prune_missing_cli_workdirs(&self) -> Result<Vec<RecentWorkdirItem>, StoreError> {
+        let (changed, snapshot) = self.write_state(|s| {
+            let before = s.config.recent_cli_workdirs.len();
+            s.config
+                .recent_cli_workdirs
+                .retain(|p| Path::new(p).is_dir());
+            (s.config.recent_cli_workdirs.len() != before, s.config.clone())
+        });
+        if changed {
+            self.persist_atomic(&snapshot)?;
+        }
+        Ok(self.list_recent_cli_workdirs())
     }
 
     /// 新增或编辑代理配置（DPAPI 加密失败时直接拒绝保存，严禁明文降级）

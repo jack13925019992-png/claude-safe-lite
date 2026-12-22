@@ -3,26 +3,40 @@ import { api, events, normalizeError } from "./api";
 import { ErrorBanner } from "./components/ErrorBanner";
 import { formatProxyOptionLabel } from "./utils/proxyFormat";
 import {
+  applyDocumentTheme,
+  detectSystemPrefersDark,
+} from "./utils/theme";
+import {
+  AlertTriangleIcon,
+  ArrowUpRightIcon,
+  AutoThemeIcon,
   BookShieldIcon,
   CheckIcon,
+  ChevronDownIcon,
   CopyIcon,
+  DownloadIcon,
   FileTextIcon,
+  FolderOpenIcon,
   GlobeShieldIcon,
   KeyIcon,
   MonitorIcon,
+  MoonIcon,
   PowerIcon,
   RefreshIcon,
   ServerIcon,
   SettingsIcon,
   ShieldIcon,
   SparklesIcon,
+  SunIcon,
   TerminalIcon,
   WifiWrenchIcon,
+  XIcon,
 } from "./components/Icons";
 import { LicenseGateView } from "./components/LicenseGateView";
 import {
   AntiBanGuideModal,
   BraveGuideModal,
+  CountrySwitchModal,
   CreateBrowserEnvModal,
   LogViewerModal,
   NetworkRepairModal,
@@ -42,6 +56,7 @@ import type {
   CheckItemResult,
   CheckReport,
   CircuitBreakerSnapshot,
+  CountrySwitchPrompt,
   ForwarderStateSnapshot,
   HumanizedError,
   LicenseStatusView,
@@ -49,6 +64,9 @@ import type {
   NetworkRepairResult,
   ProxyView,
   PurifySummary,
+  RecentWorkdirItem,
+  ThemeMode,
+  UpdateCheckOutcome,
   WatchdogAlertPayload,
 } from "./types";
 
@@ -138,6 +156,7 @@ export default function App() {
     machineBound: false,
     expiredMessage: null,
   });
+  const [appVersion, setAppVersion] = useState("2.1.0");
   const [proxies, setProxies] = useState<ProxyView[]>([]);
   const [activeProxyId, setActiveProxyId] = useState<string | null>(null);
   const [settings, setSettings] = useState<AppSettings>({
@@ -145,16 +164,35 @@ export default function App() {
     safeModeEnabled: true,
     watchdogIntervalSec: 45,
     autoStartEnabled: false,
+    themeMode: "system",
+    closeToTray: true,
   });
+  const [previewThemeMode, setPreviewThemeMode] = useState<ThemeMode | null>(
+    null,
+  );
+  const [systemIsDark, setSystemIsDark] = useState<boolean>(() =>
+    detectSystemPrefersDark(),
+  );
   const [hasInitialPurified, setHasInitialPurified] = useState<boolean>(true);
   const [braveStatus, setBraveStatus] = useState<BraveDetectionStatus | null>(
     null,
   );
+  const [braveInlineBusy, setBraveInlineBusy] = useState<
+    "pick" | "recheck" | null
+  >(null);
   const [browserEnvs, setBrowserEnvs] = useState<BrowserProfileEnv[]>([
     { id: "default", name: "默认环境" },
   ]);
   const [activeBrowserEnvId, setActiveBrowserEnvId] =
     useState<string>("default");
+  const [recentCliWorkdirs, setRecentCliWorkdirs] = useState<
+    RecentWorkdirItem[]
+  >([]);
+  const [showRecentDirs, setShowRecentDirs] = useState(false);
+  const [isCliDragging, setIsCliDragging] = useState(false);
+  const [latestUpdate, setLatestUpdate] = useState<UpdateCheckOutcome | null>(
+    null,
+  );
   const [browserState, setBrowserState] =
     useState<BrowserLifecycleState>("idle");
   const [runningProxyId, setRunningProxyId] = useState<string | null>(null);
@@ -199,12 +237,19 @@ export default function App() {
     useState<BraveDownloadInfo | null>(null);
   const [showSettingsModal, setShowSettingsModal] = useState(false);
   const [showCreateEnvModal, setShowCreateEnvModal] = useState(false);
-  const [showCloseProtectModal, setShowCloseProtectModal] = useState(false);
+  const [closeProtectSource, setCloseProtectSource] = useState<
+    "window_close" | "tray_exit" | null
+  >(null);
   const [activeWatchdogAlert, setActiveWatchdogAlert] =
     useState<WatchdogAlertPayload | null>(null);
   const [riskModalState, setRiskModalState] = useState<{
     mode: "non_critical_warn" | "force_bypass";
     warnings: CheckItemResult[];
+  } | null>(null);
+  const [countrySwitchState, setCountrySwitchState] = useState<{
+    prompt: CountrySwitchPrompt;
+    force: boolean;
+    allowWarnings?: boolean;
   } | null>(null);
 
   // 底部巡检秒数计时显示
@@ -237,14 +282,20 @@ export default function App() {
 
   const refreshFullState = useCallback(async () => {
     const st = await api.getAppState();
+    setAppVersion(st.appVersion || "2.1.0");
     setLicense(st.license);
     setProxies(st.proxies);
     setActiveProxyId(st.activeProxyId);
     setSettings(st.settings);
+    setSystemIsDark(st.systemIsDark);
     setHasInitialPurified(st.hasInitialPurified);
     setBraveStatus(st.braveStatus);
     setBrowserEnvs(st.browserEnvs);
     setActiveBrowserEnvId(st.activeBrowserEnvId);
+    setRecentCliWorkdirs(st.recentCliWorkdirs ?? []);
+    if (st.latestUpdate) {
+      setLatestUpdate(st.latestUpdate);
+    }
     setBrowserState(st.browserState);
     setRunningProxyId(st.runningProxyId);
     setForwarderState(st.forwarderState);
@@ -256,6 +307,22 @@ export default function App() {
       setBackupRecoveredNotice(true);
     }
     return st;
+  }, []);
+
+  // 实时同步外观主题（跟随系统 / 浅色 / 深色）与系统深浅切换监听
+  useEffect(() => {
+    const activeMode = previewThemeMode ?? settings.themeMode;
+    applyDocumentTheme(activeMode, systemIsDark);
+  }, [previewThemeMode, settings.themeMode, systemIsDark]);
+
+  useEffect(() => {
+    if (typeof window === "undefined" || !window.matchMedia) return;
+    const mq = window.matchMedia("(prefers-color-scheme: dark)");
+    const onMediaChange = (e: MediaQueryListEvent) => {
+      setSystemIsDark(e.matches);
+    };
+    mq.addEventListener("change", onMediaChange);
+    return () => mq.removeEventListener("change", onMediaChange);
   }, []);
 
   // 初始化订阅后端实时事件与首屏状态加载
@@ -301,12 +368,60 @@ export default function App() {
       );
       unlisteners.push(
         await events.onWindowCloseRequested(() => {
-          setShowCloseProtectModal(true);
+          setCloseProtectSource("window_close");
+        }),
+      );
+      unlisteners.push(
+        await events.onTrayExitRequested(() => {
+          setCloseProtectSource("tray_exit");
         }),
       );
       unlisteners.push(
         await events.onLicenseState((lic) => {
           setLicense(lic);
+        }),
+      );
+      unlisteners.push(
+        await events.onSystemThemeChanged((theme) => {
+          setSystemIsDark(theme === "dark");
+        }),
+      );
+      unlisteners.push(
+        await events.onUpdateAvailable((outcome) => {
+          setLatestUpdate(outcome);
+        }),
+      );
+      unlisteners.push(
+        await events.onCliDragHover(() => {
+          setIsCliDragging(true);
+        }),
+      );
+      unlisteners.push(
+        await events.onCliDragLeave(() => {
+          setIsCliDragging(false);
+        }),
+      );
+      unlisteners.push(
+        await events.onCliDragDrop((payload) => {
+          setIsCliDragging(false);
+          setCliWorkdir(payload.resolvedDir);
+          setShowRecentDirs(false);
+          showToast(
+            payload.wasFile
+              ? "已自动提取拖入文件的父目录作为 CLI 工作目录"
+              : "已填入拖入的文件夹作为 CLI 工作目录",
+          );
+        }),
+      );
+      unlisteners.push(
+        await events.onTrayAction((action) => {
+          if (action === "repair-network") {
+            setShowRepairModal(true);
+          } else if (action === "launch-browser") {
+            trayActionLaunchRef.current?.("browser");
+          } else if (action === "launch-cli") {
+            trayActionLaunchRef.current?.("cli");
+          }
         }),
       );
 
@@ -335,7 +450,11 @@ export default function App() {
       window.clearInterval(timer);
       unlisteners.forEach((fn) => fn());
     };
-  }, [refreshFullState, triggerChecks]);
+  }, [refreshFullState, triggerChecks, showToast]);
+
+  const trayActionLaunchRef = useRef<((kind: "browser" | "cli") => void) | null>(
+    null,
+  );
 
   const activeProxy = useMemo(
     () => proxies.find((p) => p.id === activeProxyId) ?? null,
@@ -431,6 +550,28 @@ export default function App() {
     }
   };
 
+  const handleCycleThemeMode = async () => {
+    const order: ThemeMode[] = ["system", "light", "dark"];
+    const nextMode =
+      order[(order.indexOf(settings.themeMode) + 1) % order.length];
+    const labelMap: Record<ThemeMode, string> = {
+      system: "跟随系统",
+      light: "浅色模式",
+      dark: "深色模式",
+    };
+    setTopError(null);
+    try {
+      const saved = await api.updateSettings({
+        ...settings,
+        themeMode: nextMode,
+      });
+      setSettings(saved);
+      showToast(`已切换外观主题：${labelMap[nextMode]}`);
+    } catch (err) {
+      setTopError(normalizeError(err));
+    }
+  };
+
   const handleSwitchBrowserEnv = async (envId: string) => {
     if (!envId || envId === activeBrowserEnvId || globalOpBusy) return;
     setSwitchingContext(true);
@@ -452,6 +593,7 @@ export default function App() {
 
   const applyLaunchOutcome = async (
     outcome: Awaited<ReturnType<typeof api.launchBrowser>>,
+    launchCtx: { force: boolean; allowWarnings?: boolean } = { force: false },
   ) => {
     if (outcome.outcome === "launched") {
       const bName =
@@ -476,6 +618,13 @@ export default function App() {
         mode: "non_critical_warn",
         warnings: outcome.warnings,
       });
+    } else if (outcome.outcome === "needsCountrySwitchConfirm") {
+      if (outcome.report) setReport(outcome.report);
+      setCountrySwitchState({
+        prompt: outcome.prompt,
+        force: launchCtx.force,
+        allowWarnings: launchCtx.allowWarnings,
+      });
     } else if (outcome.outcome === "blocked") {
       if (outcome.report) setReport(outcome.report);
       setTopError(outcome.reason);
@@ -485,6 +634,7 @@ export default function App() {
   const executeLaunchBrowser = async (
     force: boolean,
     allowWarnings?: boolean,
+    allowCountrySwitch?: boolean,
   ) => {
     if (globalOpBusy) return;
     // 若未完成首次净化，先拦截并弹出首次必做净化窗
@@ -496,8 +646,12 @@ export default function App() {
     setLaunchingBrowser(true);
     setTopError(null);
     try {
-      const outcome = await api.launchBrowser(force, allowWarnings);
-      await applyLaunchOutcome(outcome);
+      const outcome = await api.launchBrowser(
+        force,
+        allowWarnings,
+        allowCountrySwitch,
+      );
+      await applyLaunchOutcome(outcome, { force, allowWarnings });
     } catch (err) {
       setTopError(normalizeError(err));
     } finally {
@@ -548,6 +702,7 @@ export default function App() {
   const handleLaunchCli = async () => {
     setToolBusy("cli");
     setTopError(null);
+    setShowRecentDirs(false);
     try {
       const msg = await api.launchClaudeCode(cliWorkdir);
       showToast(msg);
@@ -556,6 +711,75 @@ export default function App() {
       setTopError(normalizeError(err));
     } finally {
       setToolBusy(null);
+    }
+  };
+
+  const handleRemoveRecentWorkdir = async (targetPath: string) => {
+    try {
+      const next = await api.removeRecentCliWorkdir(targetPath);
+      setRecentCliWorkdirs(next);
+      if (next.length === 0) {
+        setShowRecentDirs(false);
+      }
+    } catch (err) {
+      setTopError(normalizeError(err));
+    }
+  };
+
+  const handlePruneMissingWorkdirs = async () => {
+    try {
+      const next = await api.pruneMissingCliWorkdirs();
+      setRecentCliWorkdirs(next);
+      showToast("已清理失效的历史工作目录");
+    } catch (err) {
+      setTopError(normalizeError(err));
+    }
+  };
+
+  const handleInlinePickBrave = async () => {
+    setBraveInlineBusy("pick");
+    setTopError(null);
+    try {
+      const picked = await api.pickBravePath();
+      if (picked) {
+        setBraveStatus(picked);
+        if (picked.installed) {
+          showToast("已绑定 Brave 安全浏览器路径，可立即启动");
+          await refreshFullState();
+        }
+      }
+    } catch (err) {
+      setTopError(normalizeError(err));
+    } finally {
+      setBraveInlineBusy(null);
+    }
+  };
+
+  const handleInlineRecheckBrave = async () => {
+    setBraveInlineBusy("recheck");
+    setTopError(null);
+    try {
+      const next = await api.checkBraveStatus();
+      setBraveStatus(next);
+      if (next.installed) {
+        showToast("已检测到 Brave 安全浏览器，亮绿灯放行");
+      } else {
+        showToast("暂未扫描到 Brave，请先安装或手动指定路径");
+      }
+    } catch (err) {
+      setTopError(normalizeError(err));
+    } finally {
+      setBraveInlineBusy(null);
+    }
+  };
+
+  trayActionLaunchRef.current = (kind) => {
+    if (kind === "browser") {
+      if (browserState !== "running") {
+        void executeLaunchBrowser(false);
+      }
+    } else if (kind === "cli") {
+      void handleLaunchCli();
     }
   };
 
@@ -842,6 +1066,33 @@ export default function App() {
             </div>
 
             <div className="nav-icon-btns">
+              <button
+                type="button"
+                className="btn btn-tool btn-ghost tooltip-anchor"
+                data-tooltip={`当前外观：${
+                  settings.themeMode === "system"
+                    ? "跟随系统"
+                    : settings.themeMode === "light"
+                      ? "浅色"
+                      : "深色"
+                }（点击切换）`}
+                onClick={() => void handleCycleThemeMode()}
+              >
+                {settings.themeMode === "light" ? (
+                  <SunIcon size={14} className="text-amber" />
+                ) : settings.themeMode === "dark" ? (
+                  <MoonIcon size={14} className="text-blue" />
+                ) : (
+                  <AutoThemeIcon size={14} />
+                )}
+                <span>
+                  {settings.themeMode === "light"
+                    ? "浅色"
+                    : settings.themeMode === "dark"
+                      ? "深色"
+                      : "自动"}
+                </span>
+              </button>
               <button
                 type="button"
                 className="btn btn-tool btn-ghost"
@@ -1140,35 +1391,85 @@ export default function App() {
             </div>
 
             <div className="primary-action-row">
-              <button
-                type="button"
-                className={`btn btn-hero ${
-                  browserBtnConfig.mode === "stop"
-                    ? "btn-stop-browser"
-                    : browserBtnConfig.mode === "purify_first"
-                      ? "btn-purify-hero"
-                      : "btn-apple-accent"
-                }`}
-                disabled={browserBtnConfig.disabled}
-                onClick={() => {
-                  if (browserBtnConfig.mode === "stop") {
-                    void handleCloseBrowser();
-                  } else if (browserBtnConfig.mode === "purify_first") {
-                    setShowPurifyModal(true);
-                  } else {
-                    void executeLaunchBrowser(false);
-                  }
-                }}
-              >
-                {browserBtnConfig.mode === "purify_first" ? (
-                  <SparklesIcon size={16} />
-                ) : browserBtnConfig.mode === "stop" ? (
-                  <PowerIcon size={16} />
-                ) : (
-                  <GlobeShieldIcon size={16} />
-                )}
-                <span>{browserBtnConfig.label}</span>
-              </button>
+              {braveStatus && !braveStatus.installed ? (
+                <div className="brave-inline-guide">
+                  <div className="brave-inline-guide-head">
+                    <span className="modal-title-with-icon">
+                      <AlertTriangleIcon size={15} className="text-amber" />
+                      <span>未检测到 Brave 安全隔离浏览器</span>
+                    </span>
+                    <button
+                      type="button"
+                      className="btn-link"
+                      disabled={braveInlineBusy !== null}
+                      onClick={() => void handleInlineRecheckBrave()}
+                    >
+                      {braveInlineBusy === "recheck" ? "检测中..." : "重新检测"}
+                    </button>
+                  </div>
+                  <div className="brave-inline-guide-desc">
+                    为防止账号关联封禁，本客户端仅使用 Brave 独立沙盒。安装后点击「重新检测」即可立即放行。
+                  </div>
+                  <div className="brave-inline-guide-actions">
+                    <button
+                      type="button"
+                      className="btn btn-sm btn-primary"
+                      onClick={() =>
+                        void api.openExternal(
+                          braveStatus.downloadInfo.downloadUrl ||
+                            "https://brave.com/download/",
+                        )
+                      }
+                    >
+                      <DownloadIcon size={13} />
+                      <span>前往官网下载 Brave</span>
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-sm btn-secondary"
+                      disabled={braveInlineBusy !== null}
+                      onClick={() => void handleInlinePickBrave()}
+                    >
+                      <FolderOpenIcon size={13} />
+                      <span>
+                        {braveInlineBusy === "pick"
+                          ? "选择中..."
+                          : "手动选择 Brave 路径"}
+                      </span>
+                    </button>
+                  </div>
+                </div>
+              ) : (
+                <button
+                  type="button"
+                  className={`btn btn-hero ${
+                    browserBtnConfig.mode === "stop"
+                      ? "btn-stop-browser"
+                      : browserBtnConfig.mode === "purify_first"
+                        ? "btn-purify-hero"
+                        : "btn-apple-accent"
+                  }`}
+                  disabled={browserBtnConfig.disabled}
+                  onClick={() => {
+                    if (browserBtnConfig.mode === "stop") {
+                      void handleCloseBrowser();
+                    } else if (browserBtnConfig.mode === "purify_first") {
+                      setShowPurifyModal(true);
+                    } else {
+                      void executeLaunchBrowser(false);
+                    }
+                  }}
+                >
+                  {browserBtnConfig.mode === "purify_first" ? (
+                    <SparklesIcon size={16} />
+                  ) : browserBtnConfig.mode === "stop" ? (
+                    <PowerIcon size={16} />
+                  ) : (
+                    <GlobeShieldIcon size={16} />
+                  )}
+                  <span>{browserBtnConfig.label}</span>
+                </button>
+              )}
             </div>
 
             <div className="secondary-force-row">
@@ -1205,19 +1506,40 @@ export default function App() {
             </div>
 
             <div className="tools-body">
-              <div className="tool-block">
+              <div
+                className={`tool-block cli-drop-zone ${isCliDragging ? "drag-active" : ""}`}
+              >
                 <div className="tool-info">
                   <strong>启动 Claude Code (CLI)</strong>
-                  <span>独立终端自动注入 HTTP/HTTPS_PROXY 环境变量</span>
+                  <span>
+                    独立终端自动注入代理 · 支持拖入文件夹填入路径，记忆最近 5 个目录
+                  </span>
                 </div>
                 <div className="tool-cli-controls">
-                  <input
-                    type="text"
-                    className="form-input form-input-sm"
-                    placeholder="可选工作目录（留空默认用户主目录）"
-                    value={cliWorkdir}
-                    onChange={(e) => setCliWorkdir(e.target.value)}
-                  />
+                  <div className="cli-input-wrap">
+                    <input
+                      type="text"
+                      className="form-input form-input-sm"
+                      placeholder="拖入文件夹或输入工作目录（留空默认主目录）"
+                      value={cliWorkdir}
+                      onChange={(e) => setCliWorkdir(e.target.value)}
+                      onFocus={() => {
+                        if (recentCliWorkdirs.length > 0) {
+                          setShowRecentDirs(true);
+                        }
+                      }}
+                    />
+                    {recentCliWorkdirs.length > 0 && (
+                      <button
+                        type="button"
+                        className="cli-history-toggle"
+                        title="展开最近使用的工作目录"
+                        onClick={() => setShowRecentDirs((v) => !v)}
+                      >
+                        <ChevronDownIcon size={13} />
+                      </button>
+                    )}
+                  </div>
                   <button
                     type="button"
                     className="btn btn-sm btn-secondary tool-action-btn"
@@ -1232,6 +1554,69 @@ export default function App() {
                     <span>{toolBusy === "cli" ? "启动中..." : "启动 CLI"}</span>
                   </button>
                 </div>
+
+                {isCliDragging && (
+                  <div className="cli-drop-hint">
+                    松开鼠标即可填入真实本机目录路径（拖入文件将自动提取父目录）
+                  </div>
+                )}
+
+                {showRecentDirs && recentCliWorkdirs.length > 0 && (
+                  <div className="recent-dir-popover">
+                    <div className="recent-dir-header">
+                      <span>最近使用的工作目录（最多 5 条）</span>
+                      <div className="btn-row">
+                        {recentCliWorkdirs.some((d) => !d.exists) && (
+                          <button
+                            type="button"
+                            className="btn-link"
+                            onClick={() => void handlePruneMissingWorkdirs()}
+                          >
+                            清理失效
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          className="btn-link"
+                          onClick={() => setShowRecentDirs(false)}
+                        >
+                          收起
+                        </button>
+                      </div>
+                    </div>
+                    {recentCliWorkdirs.map((item) => (
+                      <div key={item.path} className="recent-dir-item">
+                        <button
+                          type="button"
+                          className="recent-dir-select"
+                          disabled={!item.exists}
+                          title={item.path}
+                          onClick={() => {
+                            setCliWorkdir(item.path);
+                            setShowRecentDirs(false);
+                          }}
+                        >
+                          <span className="recent-dir-path">{item.path}</span>
+                          {!item.exists && (
+                            <span className="recent-dir-missing-badge">
+                              路径已失效
+                            </span>
+                          )}
+                        </button>
+                        <button
+                          type="button"
+                          className="recent-dir-remove"
+                          title="从最近列表移除"
+                          onClick={() =>
+                            void handleRemoveRecentWorkdir(item.path)
+                          }
+                        >
+                          <XIcon size={12} />
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                )}
               </div>
 
               <div className="tool-divider" />
@@ -1297,6 +1682,17 @@ export default function App() {
         </div>
 
         <div className="footer-action-group">
+          {latestUpdate?.status === "updateAvailable" && (
+            <button
+              type="button"
+              className="update-pill tabular-nums"
+              title={`发现新版本 v${latestUpdate.latestVersion}，点击前往下载`}
+              onClick={() => void api.openExternal(latestUpdate.releaseUrl)}
+            >
+              <span>发现新版本 v{latestUpdate.latestVersion} · 前往下载</span>
+              <ArrowUpRightIcon size={12} />
+            </button>
+          )}
           <button
             type="button"
             className="btn-footer-ghost"
@@ -1384,11 +1780,31 @@ export default function App() {
       {showSettingsModal && (
         <SettingsModal
           settings={settings}
-          onClose={() => setShowSettingsModal(false)}
+          appVersion={appVersion}
+          latestUpdate={latestUpdate}
+          onUpdateChecked={(outcome) => setLatestUpdate(outcome)}
+          onPreviewTheme={(mode) => setPreviewThemeMode(mode)}
+          onClose={() => {
+            setPreviewThemeMode(null);
+            setShowSettingsModal(false);
+          }}
           onSaved={(newSettings) => {
+            setPreviewThemeMode(null);
             setSettings(newSettings);
-            showToast("安全与 Brave 浏览器设置已保存生效");
+            showToast("应用与安全设置已保存生效");
             void refreshFullState();
+          }}
+        />
+      )}
+
+      {countrySwitchState && (
+        <CountrySwitchModal
+          prompt={countrySwitchState.prompt}
+          onCancel={() => setCountrySwitchState(null)}
+          onConfirmSwitch={() => {
+            const { force, allowWarnings } = countrySwitchState;
+            setCountrySwitchState(null);
+            void executeLaunchBrowser(force, allowWarnings, true);
           }}
         />
       )}
@@ -1422,15 +1838,16 @@ export default function App() {
         />
       )}
 
-      {showCloseProtectModal && (
+      {closeProtectSource && (
         <WindowCloseProtectionModal
-          onCancel={() => setShowCloseProtectModal(false)}
+          source={closeProtectSource}
+          onCancel={() => setCloseProtectSource(null)}
           onMinimizeToTray={() => {
-            setShowCloseProtectModal(false);
+            setCloseProtectSource(null);
             void api.hideToTray();
           }}
           onConfirmExit={() => {
-            setShowCloseProtectModal(false);
+            setCloseProtectSource(null);
             void api.confirmExitApp();
           }}
         />

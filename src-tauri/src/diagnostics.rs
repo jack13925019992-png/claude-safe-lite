@@ -326,7 +326,7 @@ pub fn scrub_text_for_diagnostics(
             !t.is_empty() && t != "127.0.0.1" && !t.eq_ignore_ascii_case("localhost")
         })
         .collect();
-    sorted_hosts.sort_by(|a, b| b.len().cmp(&a.len()));
+    sorted_hosts.sort_by_key(|a| std::cmp::Reverse(a.len()));
     for h in sorted_hosts {
         if out.contains(h.as_str()) {
             out = out.replace(h.as_str(), &mask_sensitive_host(h));
